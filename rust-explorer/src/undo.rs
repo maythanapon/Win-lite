@@ -1098,6 +1098,7 @@ pub mod win {
                 extension,
                 is_hidden: false,
                 found_in: None,
+                cloud: None,
             });
         }
         Ok(out)

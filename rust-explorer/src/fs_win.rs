@@ -1,5 +1,6 @@
 use parking_lot::{Condvar, Mutex};
 pub use rust_explorer::model::IconPixels;
+use rust_explorer::cloud::{cloud_state, in_cloud_folder};
 use rust_explorer::model::{
     format_ps_set_location_arg, format_unix_timestamp, format_wt_dir_arg, friendly_type_label,
     DriveInfo, FileEntry,
@@ -341,6 +342,7 @@ pub fn read_dir_entries(path: &str, show_hidden: bool) -> Result<Vec<FileEntry>,
                 extension: String::new(),
                 is_hidden: false,
                 found_in: None,
+                cloud: None,
             })
             .collect());
     }
@@ -348,16 +350,22 @@ pub fn read_dir_entries(path: &str, show_hidden: bool) -> Result<Vec<FileEntry>,
     let tz_offset = local_utc_offset_secs();
     let open_path = maybe_extended_path(path);
     let rd = fs::read_dir(&open_path).map_err(|e| format!("Cannot open {path}: {e}"))?;
+    let in_cloud = in_cloud_folder(path);
     let mut out = Vec::new();
 
     for item in rd.flatten() {
-        out.extend(file_entry(&item, show_hidden, tz_offset));
+        out.extend(file_entry(&item, show_hidden, tz_offset, in_cloud));
     }
     Ok(out)
 }
 
 /// `None` if the item cannot be read, or is hidden and `show_hidden` is off.
-pub fn file_entry(item: &fs::DirEntry, show_hidden: bool, tz_offset: i64) -> Option<FileEntry> {
+pub fn file_entry(
+    item: &fs::DirEntry,
+    show_hidden: bool,
+    tz_offset: i64,
+    in_cloud: bool,
+) -> Option<FileEntry> {
     let name = item.file_name().to_string_lossy().to_string();
     let full_path = strip_extended_length_prefix(&item.path().to_string_lossy());
     let ext_child = maybe_extended_path(&full_path);
@@ -407,6 +415,7 @@ pub fn file_entry(item: &fs::DirEntry, show_hidden: bool, tz_offset: i64) -> Opt
         extension,
         is_hidden,
         found_in: None,
+        cloud: if in_cloud { cloud_state(attrs, is_dir) } else { None },
     })
 }
 

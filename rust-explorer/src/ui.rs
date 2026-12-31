@@ -16,6 +16,7 @@ use crate::shell_menu;
 use parking_lot::Mutex;
 use rust_explorer::archive::win::{compress_paths, extract_archive};
 use rust_explorer::archive::{archive_stem, is_supported_archive, ArchiveFormat};
+use rust_explorer::cloud::CloudState;
 use rust_explorer::frequent::unpinned_frequent;
 use rust_explorer::frequent::win::{spawn_frequent_load, WM_EXPLORER_FREQUENT_READY};
 use rust_explorer::this_pc::win::{spawn_downloads_load, WM_EXPLORER_DOWNLOADS_READY};
@@ -1528,6 +1529,34 @@ fn start_inline_rename(state: &mut ExplorerState, lock_extension: bool) {
         state.edit_cursor = state.edit_buf.chars().count();
         state.edit_select_all = true;
     }
+}
+
+/// Marks a file in a cloud folder at one side of `rc`, and returns the room left for its name.
+fn draw_cloud_state(
+    r: &mut D2dRenderer,
+    entry: &FileEntry,
+    rc: RectF,
+    side: Align,
+    zoom: f32,
+    accent: Rgba,
+    scale: f32,
+) -> RectF {
+    let Some(cloud) = entry.cloud else {
+        return rc;
+    };
+    let size = pxf(14.0 * zoom.min(1.25), scale);
+    let used = size + pxf(5.0, scale);
+    let at_left = matches!(side, Align::Left);
+    let x = if at_left { rc.x } else { rc.x + rc.w - size };
+    let icon = RectF::new(x, rc.y + (rc.h - size) * 0.5, size, size);
+    let green = Rgba::rgb_u8(46, 160, 90, 1.0);
+    match cloud {
+        CloudState::OnlineOnly => vectors::draw_cloud(r, icon, accent),
+        CloudState::Waiting => vectors::draw_download(r, icon, accent),
+        CloudState::OnDevice => vectors::draw_check_circle(r, icon, false, green),
+        CloudState::AlwaysKept => vectors::draw_check_circle(r, icon, true, green),
+    }
+    RectF::new(if at_left { rc.x + used } else { rc.x }, rc.y, (rc.w - used).max(20.0), rc.h)
 }
 
 /// A file's name, followed by its folder if it is a search result.
@@ -6217,6 +6246,7 @@ fn paint_pane(
                             (x_date - pxf(10.0, scale) - name_left).max(40.0),
                             row_h as f32,
                         );
+                        let name_rc = draw_cloud_state(r, entry, name_rc, Align::Right, snap.zoom_scale, col_accent, scale);
                         let name_font = pxf(12.5 * snap.zoom_scale, scale);
                         let meta_font = pxf(12.0 * snap.zoom_scale, scale);
                         if is_renaming {
@@ -6499,6 +6529,7 @@ fn paint_pane(
                             let top_y = y + pxf(5.0, scale);
                             let bot_y = y + top_h;
                             let name_rc = RectF::new(text_left, top_y, left_w, top_h);
+                            let name_rc = draw_cloud_state(r, entry, name_rc, Align::Left, snap.zoom_scale, col_accent, scale);
                             if is_renaming {
                                 draw_inline_rename_box(
                                     r,
@@ -6584,6 +6615,7 @@ fn paint_pane(
                                 (pane_right - pxf(12.0, scale) - name_left).max(40.0),
                                 mode_row_h as f32,
                             );
+                            let name_rc = draw_cloud_state(r, entry, name_rc, Align::Left, snap.zoom_scale, col_accent, scale);
                             let name_font = pxf(12.0 * snap.zoom_scale, scale);
                             if is_renaming {
                                 draw_inline_rename_box(
@@ -6797,6 +6829,7 @@ fn paint_pane(
                                 (trc.x + trc.w - pxf(8.0, scale) - lbl_x).max(20.0),
                                 trc.h,
                             );
+                            let lbl_rc = draw_cloud_state(r, entry, lbl_rc, Align::Left, tile_zoom, col_accent, scale);
                             let lbl_font = pxf(11.5 * tile_zoom.min(1.2), scale);
                             if is_renaming {
                                 draw_inline_rename_box(
@@ -6829,6 +6862,7 @@ fn paint_pane(
                             let tx_l = icon_rc.x + icon_rc.w + pxf(10.0, scale);
                             let tw = (trc.x + trc.w - pxf(10.0, scale) - tx_l).max(20.0);
                             let name_rc = RectF::new(tx_l, trc.y + pxf(8.0, scale), tw, trc.h * 0.44);
+                            let name_rc = draw_cloud_state(r, entry, name_rc, Align::Left, tile_zoom, col_accent, scale);
                             let sub_rc = RectF::new(tx_l, trc.y + trc.h * 0.50, tw, trc.h * 0.36);
                             let lbl_font = pxf(12.0 * tile_zoom.min(1.2), scale);
                             if is_renaming {
@@ -6891,6 +6925,7 @@ fn paint_pane(
                                 (trc.w - pxf(12.0, scale)).max(20.0),
                                 lbl_h,
                             );
+                            let lbl_rc = draw_cloud_state(r, entry, lbl_rc, Align::Left, tile_zoom, col_accent, scale);
                             let lbl_font = pxf(
                                 if mode == ViewMode::MediumIcons { 10.8 } else { 11.5 } * tile_zoom.min(1.25),
                                 scale,
@@ -9010,6 +9045,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                 if let Some(folder) = entry.and_then(|e| e.found_in.as_ref()) {
                     parts.push(format!("In {folder}"));
                 }
+                parts.extend(entry.and_then(|e| e.cloud).map(|c| c.label().to_string()));
             }
             parts.join("   |   ")
         };

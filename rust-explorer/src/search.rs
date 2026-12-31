@@ -1,6 +1,7 @@
 //! Finds files by name in the folders below the open one, in the background.
 
 use crate::fs_win::file_entry;
+use rust_explorer::cloud::in_cloud_folder;
 use rust_explorer::model::FileEntry;
 use rust_explorer::nav::{local_utc_offset_secs, maybe_extended_path};
 use std::collections::VecDeque;
@@ -165,7 +166,8 @@ fn read_folder(
     let path = if folder.is_empty() { root.to_path_buf() } else { root.join(folder) };
     let mut below = Vec::new();
     let mut found = Vec::new();
-    for item in fs::read_dir(path).into_iter().flatten().flatten() {
+    let mut in_cloud = None;
+    for item in fs::read_dir(&path).into_iter().flatten().flatten() {
         if stopped() {
             break;
         }
@@ -178,7 +180,8 @@ fn read_folder(
             continue;
         }
         if !folder.is_empty() && name.to_lowercase().contains(text) {
-            if let Some(mut entry) = file_entry(&item, show_hidden, local_utc_offset_secs()) {
+            let in_cloud = *in_cloud.get_or_insert_with(|| in_cloud_folder(&path.to_string_lossy()));
+            if let Some(mut entry) = file_entry(&item, show_hidden, local_utc_offset_secs(), in_cloud) {
                 entry.found_in = Some(folder.to_string());
                 found.push(entry);
             }

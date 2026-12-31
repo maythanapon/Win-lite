@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use crate::cloud::CloudState;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -126,6 +127,8 @@ pub struct FileEntry {
     pub is_hidden: bool,
     /// For a search result: the folder it is in, relative to the open one.
     pub found_in: Option<String>,
+    /// `None` outside cloud folders.
+    pub cloud: Option<CloudState>,
 }
 
 /// The search below the open folder that belongs to the text in the search box.

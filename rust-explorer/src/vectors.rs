@@ -95,6 +95,56 @@ pub fn draw_search_glyph(renderer: &D2dRenderer, rect: RectF, color: ColorF) {
     );
 }
 
+/// The parts of three circles that make a cloud, above a flat base.
+pub fn draw_cloud(renderer: &D2dRenderer, rect: RectF, color: ColorF) {
+    let (x0, y0, s) = square_box(rect);
+    let arcs = [
+        (0.27, 0.60, 0.19, 90.0, 255.0),
+        (0.50, 0.45, 0.25, 190.0, 335.0),
+        (0.76, 0.61, 0.18, 280.0, 450.0),
+    ];
+    let mut points = Vec::new();
+    for (cx, cy, radius, from, to) in arcs {
+        for step in 0..=8 {
+            let angle = f32::to_radians(from + (to - from) * step as f32 / 8.0);
+            points.push(pt(x0, y0, s, cx + radius * angle.cos(), cy + radius * angle.sin()));
+        }
+    }
+    renderer.stroke_polyline(&points, color, stroke_w(s, 0.09), true);
+}
+
+/// An arrow down onto a line.
+pub fn draw_download(renderer: &D2dRenderer, rect: RectF, color: ColorF) {
+    let (x0, y0, s) = square_box(rect);
+    for line in [
+        &[(0.50, 0.12), (0.50, 0.66)][..],
+        &[(0.27, 0.45), (0.50, 0.68), (0.73, 0.45)],
+        &[(0.20, 0.88), (0.80, 0.88)],
+    ] {
+        let points: Vec<_> = line.iter().map(|&(x, y)| pt(x0, y0, s, x, y)).collect();
+        renderer.stroke_polyline(&points, color, stroke_w(s, 0.10), false);
+    }
+}
+
+/// A tick in a circle, which is `filled` or an outline.
+pub fn draw_check_circle(renderer: &D2dRenderer, rect: RectF, filled: bool, color: ColorF) {
+    let (x0, y0, s) = square_box(rect);
+    let c = pt(x0, y0, s, 0.50, 0.50);
+    let tick = if filled {
+        renderer.fill_ellipse(c, s * 0.46, s * 0.46, color);
+        ColorF::rgba(1.0, 1.0, 1.0, 1.0)
+    } else {
+        renderer.stroke_ellipse(c, s * 0.42, s * 0.42, color, stroke_w(s, 0.09));
+        color
+    };
+    renderer.stroke_polyline(
+        &[pt(x0, y0, s, 0.29, 0.51), pt(x0, y0, s, 0.44, 0.66), pt(x0, y0, s, 0.71, 0.36)],
+        tick,
+        stroke_w(s, 0.10),
+        false,
+    );
+}
+
 pub fn draw_close_x(renderer: &D2dRenderer, rect: RectF, color: ColorF) {
     let (x0, y0, s) = square_box(rect);
     let sw = stroke_w(s, 0.115);

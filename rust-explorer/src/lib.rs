@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod cloud;
 pub mod frequent;
 pub mod gesture;
 pub mod model;

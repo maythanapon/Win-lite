@@ -47,6 +47,17 @@ Settings are JSON files in `%LOCALAPPDATA%\MyExplorer`, separate from Win-lite's
 - `Ctrl+Shift+N` / `F2` / `F5`: new folder / rename / refresh
 - `Del` / `Shift+Del`: move to Recycle Bin / delete permanently
 
+## Cloud files
+
+In folders kept in sync by iCloud, OneDrive and similar apps, each file shows where it is:
+
+- cloud: online only
+- arrow down: waiting to download
+- tick in an outlined circle: on this device
+- tick in a filled circle: always kept on this device
+
+Select a file to see its state in words in the status bar.
+
 ## Known issues from upstream
 
 - [Win-lite#24](https://github.com/Watchdogitsme/Win-lite/issues/24): Windows can freeze when right-clicking the Rust Explorer shortcut. The likely cause is QuickSearch, which suspends the Start menu process that "Pin to Start" appears to depend on. My Explorer does not include QuickSearch and never suspends other processes.

@@ -925,6 +925,7 @@ mod tests {
             extension: String::new(),
             is_hidden: false,
             found_in: None,
+            cloud: None,
         }
     }
 
