@@ -820,7 +820,7 @@ mod tests {
             entry("zebra.txt", false, 50),
             entry("alpha_dir", true, 0),
             entry("beta.txt", false, 200),
-        ];
+        ].into();
         rebuild_filtered_indices(&mut tab);
         assert_eq!(tab.entries[tab.filtered_indices[0]].name, "alpha_dir");
         assert_eq!(tab.entries[tab.filtered_indices[1]].name, "beta.txt");
@@ -908,7 +908,7 @@ mod tests {
         let mut old_folder = entry("OldFolder", true, 0);
         old_folder.modified_secs = now - 40 * 86_400;
 
-        tab.entries = vec![old_folder, today_older_file, today_file, today_folder];
+        tab.entries = vec![old_folder, today_older_file, today_file, today_folder].into();
         rebuild_filtered_indices_at(&mut tab, now);
         let ordered: Vec<&str> = tab
             .filtered_indices
@@ -945,8 +945,8 @@ mod tests {
             entry("1notes.txt", false, 500),
             entry("alpha.zip", false, 2_000_000),
             entry("zeta.txt", false, 0),
-        ];
-        tab.entries[1].type_label = "Compressed (zipped) Folder".into();
+        ].into();
+        std::sync::Arc::make_mut(&mut tab.entries)[1].type_label = "Compressed (zipped) Folder".into();
 
         tab.group_by = GroupBy::Name;
         rebuild_filtered_indices_at(&mut tab, 1_700_050_000);
@@ -1100,7 +1100,7 @@ mod tests {
     #[test]
     fn thumbnail_grid_ignores_collapsed_groups() {
         let mut tab = TabState::new(Location::Dir(r"C:\test".into()));
-        tab.entries = vec![entry("alpha.txt", false, 100), entry("zeta.txt", false, 200)];
+        tab.entries = vec![entry("alpha.txt", false, 100), entry("zeta.txt", false, 200)].into();
         tab.group_by = GroupBy::Name;
         tab.collapsed_groups.insert("name:1".to_string());
 

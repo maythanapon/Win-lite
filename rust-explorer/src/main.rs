@@ -47,7 +47,7 @@ fn main() {
         let drives = fs_win::enumerate_drives();
         let sample_dir = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string());
         let mut tab = TabState::new(Location::Dir(sample_dir.clone()));
-        tab.entries = fs_win::read_dir_entries(&sample_dir, false).unwrap_or_default();
+        tab.entries = fs_win::read_dir_entries(&sample_dir, false).unwrap_or_default().into();
         rebuild_filtered_indices(&mut tab);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let (ws_mb, priv_mb) = fs_win::get_memory_usage_mb();

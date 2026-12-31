@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 pub use rust_explorer::model::IconPixels;
 use rust_explorer::model::{
     format_ps_set_location_arg, format_unix_timestamp, format_wt_dir_arg, friendly_type_label,
@@ -9,6 +9,7 @@ use rust_explorer::nav::{
 };
 use rust_explorer::preview::win::{extract_shell_item_image, hbitmap_to_pbgra};
 use rust_explorer::preview::BoundedLruCache;
+use rust_explorer::thumbs::ThumbStore;
 use rust_explorer::undo::win::{com_delete_paths, com_new_folder, com_rename_item};
 use rust_explorer::undo::UndoRecord;
 use std::cell::RefCell;
@@ -455,11 +456,6 @@ enum IconJob {
         ext: String,
         is_dir: bool,
     },
-    Thumbnail {
-        path: String,
-        ext: String,
-        is_dir: bool,
-    },
     Drive(String),
     SidebarPath(String),
 }
@@ -472,22 +468,62 @@ struct IconRequest {
 
 struct IconMap {
     icons: BoundedLruCache<String, Option<Arc<IconPixels>>>,
-    thumbs: BoundedLruCache<String, Option<Arc<IconPixels>>>,
     pending: HashSet<String>,
 }
 
-/// Non-blocking icon & thumbnail cache backed by a dedicated COM STA worker thread extracting
-/// premultiplied BGRA bitmaps so Direct2D `WM_PAINT` never blocks on shell icon I/O.
+/// Cloud photos fetch each thumbnail from the network, about a second apiece. Measured on an
+/// iCloud folder, 4 to 8 at once load five times faster than one; more than that gains nothing.
+const THUMB_WORKERS: usize = 6;
+
+struct ThumbJob {
+    path: String,
+    ext: String,
+    size: i32,
+}
+
+impl ThumbJob {
+    fn new(entry: &FileEntry, size: i32) -> Self {
+        Self {
+            path: entry.path.clone(),
+            ext: entry.extension.clone(),
+            size,
+        }
+    }
+}
+
+fn thumb_key(entry: &FileEntry, size: i32) -> String {
+    format!("thumb:{}@{size}", entry.path.to_ascii_lowercase())
+}
+
+struct ThumbLoader {
+    store: Mutex<ThumbStore<ThumbJob, Option<Arc<IconPixels>>>>,
+    queued: Condvar,
+}
+
+fn load_thumbnail(job: &ThumbJob) -> Option<IconPixels> {
+    let extract =
+        || extract_shell_item_image(&job.path, job.size, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK);
+    // Cloud providers fail now and then when busy, and a second try works.
+    extract().or_else(extract).or_else(|| {
+        extract_shfi_pixels(&format!("file.{}", job.ext), FILE_ATTRIBUTE_NORMAL.0, true, true)
+    })
+}
+
+/// Non-blocking icon & thumbnail cache. COM STA worker threads extract premultiplied BGRA
+/// bitmaps so Direct2D `WM_PAINT` never blocks on shell icon I/O: one for icons, several for
+/// thumbnails, which can be slow enough to hold up everything behind them.
 pub struct AsyncIconStore {
     map: Arc<Mutex<IconMap>>,
     tx: Sender<IconRequest>,
+    thumbs: Arc<ThumbLoader>,
+    thumb_workers_started: AtomicBool,
+    notify: (isize, u32),
 }
 
 impl AsyncIconStore {
     pub fn new(notify_hwnd: HWND, notify_msg: u32) -> Self {
         let map = Arc::new(Mutex::new(IconMap {
             icons: BoundedLruCache::new(128),
-            thumbs: BoundedLruCache::new(64),
             pending: HashSet::new(),
         }));
         let (tx, rx) = mpsc::channel::<IconRequest>();
@@ -587,37 +623,6 @@ impl AsyncIconStore {
                                 )
                             }
                         }
-                        IconJob::Thumbnail { path, ext, is_dir } => {
-                            if *is_dir {
-                                extract_shell_item_image(
-                                    path,
-                                    item.size,
-                                    SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
-                                )
-                                .or_else(|| {
-                                    extract_shfi_pixels(
-                                        "folder",
-                                        FILE_ATTRIBUTE_DIRECTORY.0,
-                                        true,
-                                        true,
-                                    )
-                                })
-                            } else {
-                                extract_shell_item_image(
-                                    path,
-                                    item.size,
-                                    SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
-                                )
-                                .or_else(|| {
-                                    let dummy = if ext.is_empty() {
-                                        "file".to_string()
-                                    } else {
-                                        format!("file.{ext}")
-                                    };
-                                    extract_shfi_pixels(&dummy, FILE_ATTRIBUTE_NORMAL.0, true, true)
-                                })
-                            }
-                        }
                         IconJob::Drive(root) => extract_shfi_pixels(
                             root,
                             FILE_ATTRIBUTE_DIRECTORY.0,
@@ -646,11 +651,7 @@ impl AsyncIconStore {
 
                     let mut g = worker_map.lock();
                     g.pending.remove(&item.key);
-                    if item.key.starts_with("thumb:") {
-                        g.thumbs.insert(item.key, pixels);
-                    } else {
-                        g.icons.insert(item.key, pixels);
-                    }
+                    g.icons.insert(item.key, pixels);
                 }
 
                 if !worker_repaint.swap(true, Ordering::SeqCst) {
@@ -670,17 +671,73 @@ impl AsyncIconStore {
             }
         });
 
-        Self { map, tx }
+        Self {
+            map,
+            tx,
+            thumbs: Arc::new(ThumbLoader {
+                store: Mutex::new(ThumbStore::new(64)),
+                queued: Condvar::new(),
+            }),
+            thumb_workers_started: AtomicBool::new(false),
+            notify: (hwnd_raw, notify_msg),
+        }
+    }
+
+    fn start_thumb_workers(&self) {
+        let (hwnd_raw, notify_msg) = self.notify;
+        for _ in 0..THUMB_WORKERS {
+            let loader = Arc::clone(&self.thumbs);
+            std::thread::spawn(move || {
+                let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                loop {
+                    let (key, job) = {
+                        let mut store = loader.store.lock();
+                        loop {
+                            match store.next_job() {
+                                Some(next) => break next,
+                                None => loader.queued.wait(&mut store),
+                            }
+                        }
+                    };
+                    let pixels = load_thumbnail(&job).map(Arc::new);
+                    loader.store.lock().finish(key, pixels);
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            notify_msg,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// Call before a paint asks for thumbnails, and `end_frame` after.
+    pub fn begin_frame(&self) {
+        self.thumbs.store.lock().begin_frame();
+    }
+
+    /// Starts loading what the paint asked for. Returns how many thumbnails the cache holds.
+    pub fn end_frame(&self) -> usize {
+        let (capacity, has_jobs) = {
+            let mut store = self.thumbs.store.lock();
+            store.end_frame();
+            (store.capacity(), store.has_jobs())
+        };
+        if has_jobs {
+            if !self.thumb_workers_started.swap(true, Ordering::SeqCst) {
+                self.start_thumb_workers();
+            }
+            self.thumbs.queued.notify_all();
+        }
+        capacity
     }
 
     fn get_or_send(&self, key: String, size: i32, job: IconJob) -> Option<(String, Arc<IconPixels>)> {
         let mut g = self.map.lock();
-        let cached = if key.starts_with("thumb:") {
-            g.thumbs.get(&key)
-        } else {
-            g.icons.get(&key)
-        };
-        if let Some(cached) = cached {
+        if let Some(cached) = g.icons.get(&key) {
             return cached.as_ref().map(|px| (key, Arc::clone(px)));
         }
         if g.pending.insert(key.clone()) {
@@ -733,13 +790,27 @@ impl AsyncIconStore {
             };
             return self.get_or_send(key, size, job);
         }
-        let key = format!("thumb:{}@{size}", entry.path.to_ascii_lowercase());
-        let job = IconJob::Thumbnail {
-            path: entry.path.clone(),
-            ext: entry.extension.clone(),
-            is_dir: false,
-        };
-        self.get_or_send(key, size, job)
+        let key = thumb_key(entry, size);
+        let pixels = self
+            .thumbs
+            .store
+            .lock()
+            .get_or_queue(&key, || ThumbJob::new(entry, size))
+            .cloned()
+            .flatten()?;
+        Some((key, pixels))
+    }
+
+    /// Loads a thumbnail that is about to scroll into view, once nothing visible is waiting.
+    pub fn prefetch_thumbnail(&self, entry: &FileEntry, size: i32) {
+        if entry.is_dir
+            || entry.path.starts_with("\\\\")
+            || !should_use_per_file_thumbnail(&entry.extension)
+        {
+            return;
+        }
+        let mut store = self.thumbs.store.lock();
+        store.prefetch(&thumb_key(entry, size), || ThumbJob::new(entry, size));
     }
 
     pub fn get_or_queue_drive(&self, root: &str, size: i32) -> Option<(String, Arc<IconPixels>)> {
@@ -763,16 +834,14 @@ impl AsyncIconStore {
     }
 
     pub fn evict_thumbnails(&self) {
-        let mut g = self.map.lock();
-        g.thumbs.clear();
-        g.pending.retain(|k| !k.starts_with("thumb:"));
+        self.thumbs.store.lock().clear();
     }
 
     pub fn clear(&self) {
         let mut g = self.map.lock();
         g.icons.clear();
-        g.thumbs.clear();
         g.pending.clear();
+        self.thumbs.store.lock().clear();
     }
 }
 

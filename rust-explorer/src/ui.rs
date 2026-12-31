@@ -946,17 +946,17 @@ fn load_tab_contents(tab: &mut TabState, show_hidden: bool) {
     tab.error_banner = None;
     match &tab.location {
         Location::ThisPc => {
-            tab.entries.clear();
+            tab.entries = Arc::default();
             tab.filtered_indices.clear();
             tab.display_rows.clear();
         }
         Location::RecycleBin => match enumerate_recycle_bin_entries() {
             Ok(entries) => {
-                tab.entries = entries;
+                tab.entries = entries.into();
                 rebuild_filtered_indices(tab);
             }
             Err(err) => {
-                tab.entries.clear();
+                tab.entries = Arc::default();
                 tab.filtered_indices.clear();
                 tab.display_rows.clear();
                 tab.error_banner = Some(err);
@@ -964,11 +964,11 @@ fn load_tab_contents(tab: &mut TabState, show_hidden: bool) {
         },
         Location::Dir(path) => match read_dir_entries(path, show_hidden) {
             Ok(entries) => {
-                tab.entries = entries;
+                tab.entries = entries.into();
                 rebuild_filtered_indices(tab);
             }
             Err(err) => {
-                tab.entries.clear();
+                tab.entries = Arc::default();
                 tab.filtered_indices.clear();
                 tab.display_rows.clear();
                 tab.error_banner = Some(err);
@@ -1237,7 +1237,7 @@ fn refresh_all_dir_tabs_outside_lock() {
                 tab.error_banner = None;
                 match res {
                     Ok(entries) => {
-                        tab.entries = entries;
+                        tab.entries = entries.into();
                         tab.focused_idx = None;
                         tab.anchor_idx = None;
                         rebuild_filtered_indices(tab);
@@ -1256,7 +1256,7 @@ fn refresh_all_dir_tabs_outside_lock() {
                         }
                     }
                     Err(err) => {
-                        tab.entries.clear();
+                        tab.entries = Arc::default();
                         tab.filtered_indices.clear();
                         tab.display_rows.clear();
                         tab.error_banner = Some(err);
@@ -2349,7 +2349,7 @@ unsafe extern "system" fn wnd_proc(
                                         tab.error_banner = None;
                                         match res {
                                             Ok(entries) => {
-                                                tab.entries = entries;
+                                                tab.entries = entries.into();
                                                 tab.focused_idx = None;
                                                 tab.anchor_idx = None;
                                                 rebuild_filtered_indices(tab);
@@ -2373,7 +2373,7 @@ unsafe extern "system" fn wnd_proc(
                                                 }
                                             }
                                             Err(err) => {
-                                                tab.entries.clear();
+                                                tab.entries = Arc::default();
                                                 tab.filtered_indices.clear();
                                                 tab.display_rows.clear();
                                                 tab.error_banner = Some(err);
@@ -5514,7 +5514,7 @@ struct PaneSnap {
     sort_order: SortOrder,
     group_by: GroupBy,
     view_mode: ViewMode,
-    entries: Vec<FileEntry>,
+    entries: Arc<Vec<FileEntry>>,
     filtered_indices: Vec<usize>,
     display_rows: Vec<DisplayRow>,
     selected: HashSet<usize>,
@@ -5530,7 +5530,7 @@ impl PaneSnap {
             sort_order: SortOrder::Asc,
             group_by: GroupBy::None,
             view_mode: ViewMode::Details,
-            entries: Vec::new(),
+            entries: Arc::default(),
             filtered_indices: Vec::new(),
             display_rows: Vec::new(),
             selected: HashSet::new(),
@@ -6593,6 +6593,13 @@ fn paint_pane(
             let thumb_px = px(base_thumb, scale).clamp(20, 192);
             let mode = pane_snap.view_mode;
 
+            if mode != ViewMode::SmallIcons {
+                let next_screen = end_grid_row * cols..(end_grid_row + visible_grid_rows) * cols;
+                for &ei in pane_snap.filtered_indices.iter().take(next_screen.end).skip(next_screen.start) {
+                    snap.icons.prefetch_thumbnail(&pane_snap.entries[ei], thumb_px);
+                }
+            }
+
             for grid_row in first_grid_row..end_grid_row {
                 for col in 0..cols {
                     let row = grid_row * cols + col;
@@ -7427,7 +7434,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                 sort_order: t.sort_order,
                 group_by: t.group_by,
                 view_mode: t.view_mode,
-                entries: t.entries.clone(),
+                entries: Arc::clone(&t.entries),
                 filtered_indices: t.filtered_indices.clone(),
                 display_rows: t.display_rows.clone(),
                 selected: t.selected.clone(),
@@ -7532,6 +7539,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             return;
         }
         r.set_use_squircles(snap.theme_preset.use_squircles());
+        snap.icons.begin_frame();
 
         // Adaptive Liquid Glass + DWM Accent palette
         let pal = snap.palette;
@@ -8968,6 +8976,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             );
         }
 
+        r.set_bitmap_capacity(snap.icons.end_frame() + 64);
         let _ = r.end_draw();
     });
 

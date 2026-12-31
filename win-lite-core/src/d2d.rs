@@ -213,6 +213,14 @@ mod imp {
             evicted
         }
 
+        fn set_capacity(&mut self, capacity: usize) {
+            self.capacity = capacity.max(1);
+            while self.map.len() > self.capacity {
+                let Some(oldest) = self.order.pop_front() else { break };
+                self.map.remove(&oldest);
+            }
+        }
+
         fn retain<F: FnMut(&K) -> bool>(&mut self, mut keep: F) {
             self.map.retain(|k, _| keep(k));
             self.order.retain(|k| self.map.contains_key(k));
@@ -429,6 +437,10 @@ mod imp {
 
         pub fn set_use_squircles(&mut self, enabled: bool) {
             self.use_squircles = enabled;
+        }
+
+        pub fn set_bitmap_capacity(&mut self, capacity: usize) {
+            self.bitmaps.set_capacity(capacity);
         }
 
         pub fn evict_bitmaps(&mut self) {

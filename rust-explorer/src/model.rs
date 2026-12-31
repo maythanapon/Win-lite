@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub use win_lite_core::d2d::IconPixels;
 
@@ -240,7 +241,8 @@ pub struct TabState {
     pub location: Location,
     pub back_stack: Vec<Location>,
     pub forward_stack: Vec<Location>,
-    pub entries: Vec<FileEntry>,
+    /// Shared, so that a repaint does not copy the whole folder.
+    pub entries: Arc<Vec<FileEntry>>,
     pub filtered_indices: Vec<usize>,
     pub display_rows: Vec<DisplayRow>,
     pub selected: HashSet<usize>,
@@ -263,7 +265,7 @@ impl TabState {
             location,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
-            entries: Vec::new(),
+            entries: Arc::default(),
             filtered_indices: Vec::new(),
             display_rows: Vec::new(),
             selected: HashSet::new(),

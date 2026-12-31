@@ -35,6 +35,15 @@ where
         self.capacity
     }
 
+    /// Evicts the least recently used entries that no longer fit.
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+        while self.map.len() > self.capacity {
+            let Some(oldest) = self.order.pop_front() else { break };
+            self.map.remove(&oldest);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }
