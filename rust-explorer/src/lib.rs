@@ -4,6 +4,8 @@ pub mod model;
 pub mod nav;
 pub mod preview;
 pub mod theme;
+#[cfg(windows)]
+pub mod transfer;
 pub mod undo;
 pub mod watcher;
 pub mod window_state;

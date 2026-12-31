@@ -17,7 +17,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
-      - name: Run unit tests
-        run: cargo test --workspace --lib --locked
+      - name: Run tests
+        run: cargo test --workspace --locked
       - name: Build
         run: cargo build --release --locked

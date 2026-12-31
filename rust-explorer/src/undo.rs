@@ -176,12 +176,14 @@ pub mod win {
     use super::*;
     use crate::model::{format_unix_timestamp, FileEntry};
     use crate::nav::{local_utc_offset_secs, maybe_extended_path, strip_extended_length_prefix};
+    use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::fs;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
+    use std::rc::Rc;
+    use windows::core::{implement, GUID, HRESULT, PCSTR, PCWSTR, PWSTR};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
     use windows::Win32::System::Com::{
@@ -192,8 +194,11 @@ pub mod win {
     use windows::Win32::System::SystemServices::SFGAO_FOLDER;
     use windows::Win32::UI::Shell::{
         BHID_EnumItems, BHID_SFUIObject, FOLDERID_RecycleBinFolder, FileOperation, IContextMenu,
-        IEnumShellItems, IFileOperation, IShellItem, IShellItem2, SHCreateItemFromParsingName,
-        SHGetKnownFolderItem, CMF_NORMAL, CMINVOKECOMMANDINFO, FILEOPERATION_FLAGS,
+        IEnumShellItems, IFileOperation, IFileOperationProgressSink,
+        IFileOperationProgressSink_Impl, IShellItem, IShellItem2, SHCreateItemFromParsingName,
+        SHGetKnownFolderItem, CMF_NORMAL, CMINVOKECOMMANDINFO, COPYENGINE_E_USER_CANCELLED,
+        COPYENGINE_S_PENDING, COPYENGINE_S_USER_IGNORED,
+        FILEOPERATION_FLAGS,
         FOFX_ADDUNDORECORD, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
         KF_FLAG_DEFAULT, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
         SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEEDITING,
@@ -471,33 +476,222 @@ pub mod win {
         Ok(target_clean)
     }
 
+    /// What to do when a copied or moved item meets an existing one with the same name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Conflict {
+        /// Let the user choose in the Windows "Replace or Skip Files" window.
+        Ask,
+        /// Replace files and merge folders without asking.
+        Replace,
+    }
+
+    /// One item that was copied or moved.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Transferred {
+        pub src: String,
+        /// Where it ended up, which differs from the request after "keep both".
+        pub dst: String,
+        /// Something with this path was already there.
+        pub replaced: bool,
+    }
+
+    #[derive(Debug, Default)]
+    pub struct TransferOutcome {
+        pub done: Vec<Transferred>,
+        /// Why some of the items are missing from `done`.
+        pub problem: Option<String>,
+    }
+
+    /// True for paths the Shell cannot handle, which go through `std::fs` instead.
+    pub fn needs_long_path(path: &str) -> bool {
+        path.encode_utf16().count() >= 255
+    }
+
+    fn path_exists(path: &str) -> bool {
+        Path::new(&maybe_extended_path(path)).exists()
+    }
+
+    const SKIPPED: &str = "Some items were skipped or cancelled";
+
+    struct Finished {
+        src_key: String,
+        dst: Option<String>,
+        result: HRESULT,
+    }
+
+    /// Whether an item's result means it was really copied or moved.
+    fn was_transferred(result: HRESULT) -> bool {
+        result.is_ok() && result != COPYENGINE_S_USER_IGNORED && result != COPYENGINE_S_PENDING
+    }
+
+    fn describe_failure(result: HRESULT) -> String {
+        if result == COPYENGINE_E_USER_CANCELLED {
+            return SKIPPED.to_string();
+        }
+        format!("File operation failed: {}", windows::core::Error::from(result))
+    }
+
+    /// Records how each item ended, because a user can skip or rename single items.
+    #[implement(IFileOperationProgressSink)]
+    struct TransferSink(Rc<RefCell<Vec<Finished>>>);
+
+    impl TransferSink_Impl {
+        fn record(&self, src: Option<&IShellItem>, result: HRESULT, created: Option<&IShellItem>) {
+            let path = |item: &IShellItem| unsafe {
+                item.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| take_pwstr(p))
+            };
+            if let Some(src) = src.and_then(path) {
+                self.0.borrow_mut().push(Finished {
+                    src_key: norm_key(&src),
+                    dst: created.and_then(path),
+                    result,
+                });
+            }
+        }
+    }
+
+    #[allow(non_snake_case)]
+    impl IFileOperationProgressSink_Impl for TransferSink_Impl {
+        fn StartOperations(&self) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PreRenameItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PostRenameItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Option<&IShellItem>,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PreMoveItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PostMoveItem(
+            &self,
+            _: u32,
+            src: Option<&IShellItem>,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+            result: HRESULT,
+            created: Option<&IShellItem>,
+        ) -> windows::core::Result<()> {
+            self.record(src, result, created);
+            Ok(())
+        }
+        fn PreCopyItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PostCopyItem(
+            &self,
+            _: u32,
+            src: Option<&IShellItem>,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+            result: HRESULT,
+            created: Option<&IShellItem>,
+        ) -> windows::core::Result<()> {
+            self.record(src, result, created);
+            Ok(())
+        }
+        fn PreDeleteItem(&self, _: u32, _: Option<&IShellItem>) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PostDeleteItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: HRESULT,
+            _: Option<&IShellItem>,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PreNewItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PostNewItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+            _: &PCWSTR,
+            _: u32,
+            _: HRESULT,
+            _: Option<&IShellItem>,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn ResetTimer(&self) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn PauseTimer(&self) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn ResumeTimer(&self) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+
     /// Copies or moves `(src_path, dest_full_path)` pairs via COM `IFileOperation`
-    /// (`FOF_ALLOWUNDO | FOFX_ADDUNDORECORD`), returning the pairs that completed.
+    /// (`FOF_ALLOWUNDO | FOFX_ADDUNDORECORD`), reporting what really happened to each.
     pub fn com_copy_or_move_pairs(
         hwnd: HWND,
         pairs: &[(String, String)],
         is_move: bool,
-    ) -> Result<Vec<(String, String)>, String> {
+        conflict: Conflict,
+    ) -> Result<TransferOutcome, String> {
+        let mut outcome = TransferOutcome::default();
         if pairs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(outcome);
         }
         let _com = ComScope::enter();
-        let flags = FOF_ALLOWUNDO
-            | FOFX_ADDUNDORECORD
-            | FOF_NOCONFIRMATION
-            | FOF_NOCONFIRMMKDIR
-            | FOF_NOERRORUI;
+        let mut flags = FOF_ALLOWUNDO | FOFX_ADDUNDORECORD | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI;
+        if conflict == Conflict::Replace {
+            flags |= FOF_NOCONFIRMATION;
+        }
         let op = create_file_op(hwnd, flags)?;
-        let mut com_pairs: Vec<(String, String)> = Vec::new();
+        let mut com_pairs: Vec<Transferred> = Vec::new();
         let mut long_pairs: Vec<(String, String)> = Vec::new();
 
         for (src, dst) in pairs {
             let src_clean = strip_extended_length_prefix(src);
             let dst_clean = strip_extended_length_prefix(dst);
-            if !Path::new(&maybe_extended_path(&src_clean)).exists() {
+            if !path_exists(&src_clean) {
                 continue;
             }
-            if src_clean.len() >= 255 || dst_clean.len() >= 255 {
+            if needs_long_path(&src_clean) || needs_long_path(&dst_clean) {
                 long_pairs.push((src_clean, dst_clean));
                 continue;
             }
@@ -522,7 +716,8 @@ pub mod win {
                                 .map_err(|e| format!("CopyItem failed: {e}"))?;
                         }
                     }
-                    com_pairs.push((src_clean, dst_clean));
+                    let replaced = path_exists(&dst_clean);
+                    com_pairs.push(Transferred { src: src_clean, dst: dst_clean, replaced });
                 }
                 _ => {
                     long_pairs.push((src_clean, dst_clean));
@@ -531,39 +726,93 @@ pub mod win {
         }
 
         if !com_pairs.is_empty() {
+            let finished = Rc::new(RefCell::new(Vec::new()));
+            let sink: IFileOperationProgressSink = TransferSink(finished.clone()).into();
             unsafe {
-                op.PerformOperations()
+                let cookie = op
+                    .Advise(&sink)
                     .map_err(|e| format!("File operation failed: {e}"))?;
-                if op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false) {
-                    return Err("Operation cancelled".to_string());
+                if let Err(e) = op.PerformOperations() {
+                    outcome.problem = Some(describe_failure(e.code()));
+                } else if op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false) {
+                    outcome.problem = Some(SKIPPED.to_string());
                 }
+                let _ = op.Unadvise(cookie);
             }
-        }
-
-        let mut completed = com_pairs;
-        for (src, dst) in long_pairs {
-            let src_ext = PathBuf::from(maybe_extended_path(&src));
-            let dst_ext = PathBuf::from(maybe_extended_path(&dst));
-            if is_move {
-                if fs::rename(&src_ext, &dst_ext).is_err() {
-                    copy_recursive_long(Path::new(&src), Path::new(&dst))?;
-                    if src_ext.is_dir() {
-                        fs::remove_dir_all(&src_ext).map_err(|e| e.to_string())?;
-                    } else {
-                        fs::remove_file(&src_ext).map_err(|e| e.to_string())?;
+            let finished = finished.borrow();
+            for mut item in com_pairs {
+                let key = norm_key(&item.src);
+                let Some(end) = finished.iter().rev().find(|f| f.src_key == key) else {
+                    continue;
+                };
+                if end.result.is_err() {
+                    outcome.problem.get_or_insert_with(|| describe_failure(end.result));
+                }
+                if !was_transferred(end.result) {
+                    continue;
+                }
+                if let Some(actual) = &end.dst {
+                    if norm_key(actual) != norm_key(&item.dst) {
+                        item.dst = actual.clone();
+                        item.replaced = false;
                     }
                 }
-            } else {
-                copy_recursive_long(Path::new(&src), Path::new(&dst))?;
+                outcome.done.push(item);
             }
-            completed.push((src, dst));
         }
 
-        Ok(completed)
+        for (src, dst) in long_pairs {
+            let result = if path_exists(&dst) {
+                Err(format!("Already exists: {dst}"))
+            } else {
+                transfer_long(&src, &dst, is_move)
+            };
+            match result {
+                Ok(()) => outcome.done.push(Transferred { src, dst, replaced: false }),
+                Err(e) => outcome.problem = Some(e),
+            }
+        }
+
+        match outcome.problem {
+            Some(e) if outcome.done.is_empty() => Err(e),
+            _ => Ok(outcome),
+        }
+    }
+
+    fn transfer_long(src: &str, dst: &str, is_move: bool) -> Result<(), String> {
+        let src_ext = PathBuf::from(maybe_extended_path(src));
+        if !is_move {
+            return copy_recursive_long(Path::new(src), Path::new(dst));
+        }
+        if fs::rename(&src_ext, maybe_extended_path(dst)).is_ok() {
+            return Ok(());
+        }
+        copy_recursive_long(Path::new(src), Path::new(dst))?;
+        if src_ext.is_dir() {
+            fs::remove_dir_all(&src_ext).map_err(|e| e.to_string())
+        } else {
+            fs::remove_file(&src_ext).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Moves items for undo and redo. Does nothing at all if a destination is taken,
+    /// so a file made since then is never overwritten.
+    fn move_back(
+        hwnd: HWND,
+        pairs: &[(String, String)],
+    ) -> Result<(usize, Option<String>), String> {
+        if let Some((_, taken)) = pairs.iter().find(|(_, dst)| path_exists(dst)) {
+            return Err(format!("Another item is already at {taken}; nothing was moved"));
+        }
+        let outcome = com_copy_or_move_pairs(hwnd, pairs, true, Conflict::Ask)?;
+        let first = outcome.done.first().map(|t| t.dst.clone());
+        Ok((outcome.done.len(), first))
     }
 
     /// Restores recycled items matching `original_paths` from the Windows Recycle Bin
-    /// via `FOLDERID_RecycleBinFolder` and the Shell `"undelete"` verb.
+    /// via `FOLDERID_RecycleBinFolder` and the Shell `"undelete"` verb. When a path was
+    /// deleted more than once, the latest one comes back. Does nothing at all if
+    /// something is already at one of the paths.
     pub fn restore_from_recycle_bin(
         hwnd: HWND,
         original_paths: &[String],
@@ -571,16 +820,11 @@ pub mod win {
         if original_paths.is_empty() {
             return Ok(0);
         }
+        if let Some(taken) = original_paths.iter().find(|p| path_exists(p)) {
+            return Err(format!("Another item is already at {taken}; nothing was restored"));
+        }
         let _com = ComScope::enter();
-        let wanted: Vec<String> = original_paths
-            .iter()
-            .map(|p| {
-                strip_extended_length_prefix(p)
-                    .replace('/', "\\")
-                    .trim_end_matches('\\')
-                    .to_ascii_lowercase()
-            })
-            .collect();
+        let wanted: Vec<String> = original_paths.iter().map(|p| norm_key(p)).collect();
 
         let bin_item: IShellItem = unsafe {
             SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
@@ -592,13 +836,9 @@ pub mod win {
                 .map_err(|e| format!("Cannot enumerate Recycle Bin: {e}"))?
         };
 
-        let mut restored = 0usize;
-        let mut remaining = wanted;
+        let mut latest: Vec<Option<(u64, IShellItem)>> = vec![None; wanted.len()];
 
         loop {
-            if remaining.is_empty() {
-                break;
-            }
             let mut batch: [Option<IShellItem>; 1] = [None];
             let mut fetched = 0u32;
             let hr = unsafe { enum_items.Next(&mut batch, Some(&mut fetched)) };
@@ -628,19 +868,21 @@ pub mod win {
                 }
             };
 
-            let full = Path::new(&orig_dir)
-                .join(&name)
-                .to_string_lossy()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase();
-            if let Some(pos) = remaining.iter().position(|w| *w == full) {
-                if unsafe { invoke_undelete_verb(hwnd, &item) }.is_ok() {
-                    restored += 1;
-                    remaining.remove(pos);
-                }
+            let key = norm_key(&Path::new(&orig_dir).join(&name).to_string_lossy());
+            let Some(pos) = wanted.iter().position(|w| *w == key) else {
+                continue;
+            };
+            let deleted = deleted_ticks(&item, &item2);
+            if latest[pos].as_ref().map_or(true, |(best, _)| deleted > *best) {
+                latest[pos] = Some((deleted, item));
             }
         }
+
+        let restored = latest
+            .iter()
+            .flatten()
+            .filter(|(_, item)| unsafe { invoke_undelete_verb(hwnd, item) }.is_ok())
+            .count();
 
         if restored == 0 {
             Err("Could not find deleted item(s) in Recycle Bin to restore".to_string())
@@ -656,8 +898,29 @@ pub mod win {
             .to_ascii_lowercase()
     }
 
+    fn filetime_ticks(ft: windows::Win32::Foundation::FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+    }
+
+    /// When a Recycle Bin item was deleted. The Shell property is rounded to seconds, so
+    /// prefer the record Windows keeps in the `$I` file next to the item's `$R` file.
+    fn deleted_ticks(item: &IShellItem, item2: &IShellItem2) -> u64 {
+        let from_record = || -> Option<u64> {
+            let path = unsafe { take_pwstr(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?) };
+            let data = Path::new(&path);
+            let id = data.file_name()?.to_str()?.strip_prefix("$R")?;
+            let record = fs::read(data.with_file_name(format!("$I{id}"))).ok()?;
+            Some(u64::from_le_bytes(record.get(16..24)?.try_into().ok()?))
+        };
+        from_record().unwrap_or_else(|| {
+            unsafe { item2.GetFileTime(&PKEY_RECYCLE_DATE_DELETED) }
+                .map(filetime_ticks)
+                .unwrap_or(0)
+        })
+    }
+
     fn filetime_to_unix_secs(ft: windows::Win32::Foundation::FILETIME) -> i64 {
-        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+        let ticks = filetime_ticks(ft);
         if ticks == 0 {
             return 0;
         }
@@ -935,9 +1198,8 @@ pub mod win {
                     .iter()
                     .map(|(orig_src, moved_dst)| (moved_dst.clone(), orig_src.clone()))
                     .collect();
-                let done = com_copy_or_move_pairs(hwnd, &reverse_pairs, true)?;
-                let first = done.first().map(|(_, dst)| dst.clone());
-                Ok((format!("Undid move ({} item(s))", done.len()), first))
+                let (count, first) = move_back(hwnd, &reverse_pairs)?;
+                Ok((format!("Undid move ({count} item(s))"), first))
             }
             UndoAction::RecycleDelete { original_paths } => {
                 let count = restore_from_recycle_bin(hwnd, original_paths)?;
@@ -969,9 +1231,8 @@ pub mod win {
                 Ok((format!("Redid copy ({count} item(s) restored)"), first))
             }
             UndoAction::Move { items } => {
-                let done = com_copy_or_move_pairs(hwnd, items, true)?;
-                let first = done.first().map(|(_, dst)| dst.clone());
-                Ok((format!("Redid move ({} item(s))", done.len()), first))
+                let (count, first) = move_back(hwnd, items)?;
+                Ok((format!("Redid move ({count} item(s))"), first))
             }
             UndoAction::RecycleDelete { original_paths } => {
                 let existing: Vec<String> = original_paths
@@ -986,6 +1247,32 @@ pub mod win {
                 com_delete_paths(hwnd, &existing, false)?;
                 Ok((format!("Redid delete ({count} item(s) recycled)"), None))
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::Foundation::{E_ACCESSDENIED, S_OK};
+        use windows::Win32::UI::Shell::{COPYENGINE_E_SHARING_VIOLATION_SRC, COPYENGINE_S_MERGE};
+
+        #[test]
+        fn only_finished_items_count_as_transferred() {
+            assert!(was_transferred(S_OK));
+            assert!(was_transferred(COPYENGINE_S_MERGE));
+            assert!(!was_transferred(E_ACCESSDENIED));
+            assert!(!was_transferred(COPYENGINE_S_USER_IGNORED));
+            // Sent while the "Replace or Skip Files" window waits for an answer, and
+            // never followed up for some items when the user closes it.
+            assert!(!was_transferred(COPYENGINE_S_PENDING));
+        }
+
+        #[test]
+        fn cancelling_is_not_described_as_a_failure() {
+            assert_eq!(describe_failure(COPYENGINE_E_USER_CANCELLED), SKIPPED);
+            assert!(describe_failure(E_ACCESSDENIED).starts_with("File operation failed"));
+            // Windows has no text for this one, so the code itself must show.
+            assert!(describe_failure(COPYENGINE_E_SHARING_VIOLATION_SRC).contains("0x8027"));
         }
     }
 }

@@ -2,10 +2,10 @@ use crate::d2d::{Align, ColorF, D2dRenderer, FontKind, RectF};
 use crate::vectors;
 use crate::fs_win::{
     clipboard_get_files, clipboard_has_files, clipboard_set_files, copy_text_to_clipboard,
-    create_new_folder, delete_paths, drop_files, empty_recycle_bin, enumerate_drives,
+    create_new_folder, delete_paths, empty_recycle_bin, enumerate_drives,
     enumerate_wsl_distros, get_memory_usage_mb, init_ole, load_embedded_icon,
     local_utc_offset_secs, open_properties_async,
-    open_terminal_async, paste_files, quick_access_dirs, read_dir_entries,
+    open_terminal_async, quick_access_dirs, read_dir_entries,
     read_text_from_clipboard, register_drop_target, rename_entry, shell_open_async,
     start_drag_drop, to_wide, trim_working_set, uninit_ole, unregister_drop_target,
     AsyncIconStore, DropPayload, OpDonePayload, WM_EXPLORER_DRAG_LEAVE, WM_EXPLORER_DRAG_OVER,
@@ -40,9 +40,10 @@ use rust_explorer::theme::{
     parse_colorization_argb, save_shared_theme_preset, BackdropKind, ExplorerPalette, Rgba,
     ThemeMode, ThemePreset, WINLITE_CONFIG_BROADCAST_MSG, WINLITE_THEME_BROADCAST_MSG,
 };
+use rust_explorer::transfer::{drop_files, paste_files, TransferReport};
 use rust_explorer::undo::win::{
     delete_recycle_bin_by_fs_paths, enumerate_recycle_bin_entries, execute_redo, execute_undo,
-    restore_all_recycle_bin, restore_recycle_bin_by_fs_paths,
+    restore_all_recycle_bin, restore_recycle_bin_by_fs_paths, Conflict,
 };
 use rust_explorer::undo::{UndoRecord, UndoStack};
 use rust_explorer::watcher::{DirChangeEvent, DirWatcherManager, WM_EXPLORER_DIR_CHANGED};
@@ -1661,15 +1662,31 @@ fn spawn_rename_item(hwnd: HWND, old_path: String, new_name: String) {
     });
 }
 
+/// Status bar text for a finished paste or drop.
+fn transfer_note(report: &TransferReport, copied_word: &str, place: &str) -> String {
+    let mut parts = Vec::new();
+    if report.moved > 0 {
+        parts.push(format!("Moved {} item(s){place}", report.moved));
+    }
+    if report.copied > 0 {
+        parts.push(format!("{copied_word} {} item(s){place}", report.copied));
+    }
+    if report.replaced > 0 {
+        parts.push(format!("{} replaced or merged, undo skips these", report.replaced));
+    }
+    parts.extend(report.problem.clone());
+    if parts.is_empty() {
+        return "Nothing to do".to_string();
+    }
+    parts.join(" - ")
+}
+
 fn spawn_clipboard_paste(hwnd: HWND, dest: String, sources: Vec<String>, is_move: bool) {
     let hwnd_raw = hwnd.0 as isize;
     std::thread::spawn(move || {
         let h = HWND(hwnd_raw as *mut _);
-        let (note, undos) = match paste_files(h, &dest, &sources, is_move) {
-            Ok((n, undo)) => (
-                format!("{} {n} item(s)", if is_move { "Moved" } else { "Pasted" }),
-                undo.into_iter().collect(),
-            ),
+        let (note, undos) = match paste_files(h, &dest, &sources, is_move, Conflict::Ask) {
+            Ok(report) => (transfer_note(&report, "Pasted", ""), report.undo),
             Err(e) => (e, Vec::new()),
         };
         post_op_done(h, note, None, false, undos);
@@ -1715,21 +1732,14 @@ fn spawn_drop_files(
             .filter(|s| !s.is_empty())
             .unwrap_or(&dest)
             .to_string();
-        let (note, undos) = match drop_files(h, &dest, &files, ctrl_held, shift_held) {
-            Ok((moved, copied, undos)) => {
-                let msg = if moved > 0 && copied > 0 {
-                    format!("Moved {moved}, copied {copied} item(s) to {dest_name}")
-                } else if moved > 0 {
-                    format!("Moved {moved} item(s) to {dest_name}")
-                } else if copied > 0 {
-                    format!("Copied {copied} item(s) to {dest_name}")
-                } else {
-                    "No items dropped".to_string()
-                };
-                (msg, undos)
-            }
-            Err(e) => (e, Vec::new()),
-        };
+        let (note, undos) =
+            match drop_files(h, &dest, &files, ctrl_held, shift_held, Conflict::Ask) {
+                Ok(report) => (
+                    transfer_note(&report, "Copied", &format!(" to {dest_name}")),
+                    report.undo,
+                ),
+                Err(e) => (e, Vec::new()),
+            };
         post_op_done(h, note, None, false, undos);
     });
 }

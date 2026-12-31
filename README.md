@@ -40,7 +40,12 @@ Settings are JSON files in `%LOCALAPPDATA%\MyExplorer`, separate from Win-lite's
 ## Known issues from upstream
 
 - [Win-lite#24](https://github.com/Watchdogitsme/Win-lite/issues/24): Windows can freeze when right-clicking the Rust Explorer shortcut.
-- [Win-lite#19](https://github.com/Watchdogitsme/Win-lite/issues/19): pasting over an existing file makes a copy instead of replacing it.
+
+## Copying, moving and undo
+
+- When a name is already taken, Windows asks whether to replace, skip or decide for each file. Pasting a copy next to its original still makes a "- Copy".
+- Undo never touches files that were replaced or folders that were merged. A replaced file cannot be brought back.
+- Undo stops with a message if something new is already at the original place.
 
 ## Layout
 

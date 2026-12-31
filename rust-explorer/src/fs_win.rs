@@ -5,18 +5,14 @@ use rust_explorer::model::{
     DriveInfo, FileEntry,
 };
 use rust_explorer::nav::{
-    is_same_parent, is_self_or_descendant, is_wsl_root, maybe_extended_path, same_drive,
-    strip_extended_length_prefix, wsl_root_prefix,
+    is_wsl_root, maybe_extended_path, strip_extended_length_prefix, wsl_root_prefix,
 };
 use rust_explorer::preview::win::{extract_shell_item_image, hbitmap_to_pbgra};
 use rust_explorer::preview::BoundedLruCache;
-use rust_explorer::undo::win::{
-    com_copy_or_move_pairs, com_delete_paths, com_new_folder, com_rename_item,
-};
+use rust_explorer::undo::win::{com_delete_paths, com_new_folder, com_rename_item};
 use rust_explorer::undo::UndoRecord;
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::ffi::OsStr;
 use std::fs;
 use std::mem::{size_of, transmute, zeroed};
 use std::os::windows::fs::MetadataExt;
@@ -1014,87 +1010,6 @@ pub fn delete_paths(hwnd: HWND, paths: &[String], permanent: bool) -> Result<(),
     com_delete_paths(hwnd, paths, permanent)
 }
 
-/// Copies or moves files/directories into `dest_dir` via COM `IFileOperation`, avoiding overwrite collisions
-/// and returning `(count, Option<UndoRecord>)`.
-pub fn paste_files(
-    hwnd: HWND,
-    dest_dir: &str,
-    sources: &[String],
-    is_move: bool,
-) -> Result<(usize, Option<UndoRecord>), String> {
-    let dest_ext = PathBuf::from(maybe_extended_path(dest_dir));
-    if !dest_ext.is_dir() {
-        return Err("Destination is not a directory".to_string());
-    }
-    let dest_clean = strip_extended_length_prefix(dest_dir);
-    let dest_base = Path::new(&dest_clean);
-
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    let mut reserved: HashSet<String> = HashSet::new();
-    for src_str in sources {
-        let src_clean = strip_extended_length_prefix(src_str);
-        if !Path::new(&maybe_extended_path(&src_clean)).exists() {
-            continue;
-        }
-        let Some(file_name) = Path::new(&src_clean).file_name() else {
-            continue;
-        };
-        let target = unique_dest_path(dest_base, file_name, &mut reserved);
-        pairs.push((src_clean, target.to_string_lossy().to_string()));
-    }
-
-    let completed = com_copy_or_move_pairs(hwnd, &pairs, is_move)?;
-    let count = completed.len();
-    let undo = if count == 0 {
-        None
-    } else if is_move {
-        Some(UndoRecord::moved(completed))
-    } else {
-        Some(UndoRecord::copy(
-            completed.into_iter().map(|(_, dst)| dst).collect(),
-        ))
-    };
-    Ok((count, undo))
-}
-
-fn unique_dest_path(dir: &Path, name: &OsStr, reserved: &mut HashSet<String>) -> PathBuf {
-    let mut try_claim = |candidate: PathBuf| -> Option<PathBuf> {
-        let s = candidate.to_string_lossy().to_string();
-        let key = s.to_ascii_lowercase();
-        if !reserved.contains(&key) && !Path::new(&maybe_extended_path(&s)).exists() {
-            reserved.insert(key);
-            Some(candidate)
-        } else {
-            None
-        }
-    };
-
-    if let Some(ok) = try_claim(dir.join(name)) {
-        return ok;
-    }
-    let name_str = name.to_string_lossy();
-    let p = Path::new(name_str.as_ref());
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name_str.as_ref());
-    let ext = p.extension().and_then(|e| e.to_str());
-    for i in 1..=999 {
-        let suffix = if i == 1 {
-            " - Copy".to_string()
-        } else {
-            format!(" - Copy ({i})")
-        };
-        let next_name = match ext {
-            Some(e) if !e.is_empty() => format!("{stem}{suffix}.{e}"),
-            _ => format!("{stem}{suffix}"),
-        };
-        if let Some(ok) = try_claim(dir.join(next_name)) {
-            return ok;
-        }
-    }
-    let fallback = dir.join(format!("{name_str}_copy"));
-    reserved.insert(fallback.to_string_lossy().to_ascii_lowercase());
-    fallback
-}
-
 pub fn create_new_folder(hwnd: HWND, dir: &str) -> Result<String, String> {
     com_new_folder(hwnd, dir)
 }
@@ -1484,75 +1399,4 @@ pub fn start_drag_drop(paths: &[String]) -> DROPEFFECT {
             DROPEFFECT_NONE
         }
     }
-}
-
-/// Drops files into `dest_dir` via COM `IFileOperation`, using Windows Explorer semantics:
-/// Ctrl forces Copy, Shift forces Move, default Moves on same drive and Copies across drives.
-/// Skips self/descendant drops and same-parent moves. Returns `(moved_count, copied_count, undo_records)`.
-pub fn drop_files(
-    hwnd: HWND,
-    dest_dir: &str,
-    sources: &[String],
-    ctrl_held: bool,
-    shift_held: bool,
-) -> Result<(usize, usize, Vec<UndoRecord>), String> {
-    let dest_ext = PathBuf::from(maybe_extended_path(dest_dir));
-    if !dest_ext.is_dir() {
-        return Err("Destination is not a directory".to_string());
-    }
-    let dest_clean = strip_extended_length_prefix(dest_dir);
-    let dest_base = Path::new(&dest_clean);
-
-    let mut move_pairs: Vec<(String, String)> = Vec::new();
-    let mut copy_pairs: Vec<(String, String)> = Vec::new();
-    let mut reserved: HashSet<String> = HashSet::new();
-
-    for src_str in sources {
-        let src_clean = strip_extended_length_prefix(src_str);
-        if !Path::new(&maybe_extended_path(&src_clean)).exists() {
-            continue;
-        }
-        if is_self_or_descendant(&src_clean, &dest_clean) {
-            continue;
-        }
-
-        let is_move = if ctrl_held && !shift_held {
-            false
-        } else if shift_held && !ctrl_held {
-            true
-        } else {
-            same_drive(&src_clean, &dest_clean)
-        };
-
-        if is_move && is_same_parent(&src_clean, &dest_clean) {
-            continue;
-        }
-
-        let Some(file_name) = Path::new(&src_clean).file_name() else {
-            continue;
-        };
-        let target = unique_dest_path(dest_base, file_name, &mut reserved);
-        let dst_str = target.to_string_lossy().to_string();
-        if is_move {
-            move_pairs.push((src_clean, dst_str));
-        } else {
-            copy_pairs.push((src_clean, dst_str));
-        }
-    }
-
-    let moved_done = com_copy_or_move_pairs(hwnd, &move_pairs, true)?;
-    let copied_done = com_copy_or_move_pairs(hwnd, &copy_pairs, false)?;
-    let moved = moved_done.len();
-    let copied = copied_done.len();
-
-    let mut undos = Vec::new();
-    if !moved_done.is_empty() {
-        undos.push(UndoRecord::moved(moved_done));
-    }
-    if !copied_done.is_empty() {
-        undos.push(UndoRecord::copy(
-            copied_done.into_iter().map(|(_, dst)| dst).collect(),
-        ));
-    }
-    Ok((moved, copied, undos))
 }
