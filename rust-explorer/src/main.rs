@@ -29,7 +29,9 @@ fn main() {
     use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows::Win32::System::Threading::CreateMutexW;
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_COPYDATA};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, SendMessageW, WM_COPYDATA,
+    };
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--self-test") {
@@ -90,9 +92,8 @@ fn main() {
         if arg.starts_with("--") {
             continue;
         }
-        let cleaned = arg.trim().trim_matches('"').to_string();
-        if !cleaned.is_empty() {
-            initial_dir = Some(cleaned);
+        initial_dir = rust_explorer::model::folder_argument(arg);
+        if initial_dir.is_some() {
             break;
         }
     }
@@ -128,6 +129,10 @@ fn main() {
                         lpData: bytes.as_ptr() as *mut c_void,
                     };
                     unsafe {
+                        // Only the program the user just started may pass on the focus.
+                        let mut pid = 0;
+                        GetWindowThreadProcessId(existing, Some(&mut pid));
+                        let _ = AllowSetForegroundWindow(pid);
                         let _ = SendMessageW(
                             existing,
                             WM_COPYDATA,

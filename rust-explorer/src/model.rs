@@ -966,6 +966,13 @@ pub fn is_virtual_shell_path(path: &str) -> bool {
         || lower.ends_with(".cpl")
 }
 
+/// Reads a folder given on the command line. Windows passes a drive as `"C:\"`, where the
+/// backslash escapes the closing quote, so it arrives as `C:"`.
+pub fn folder_argument(arg: &str) -> Option<String> {
+    let path = arg.trim().trim_matches('"');
+    (!path.is_empty()).then(|| normalize_quick_access_path(path))
+}
+
 pub fn normalize_quick_access_path(path: &str) -> String {
     let norm = path.trim().replace('/', "\\");
     let trimmed = norm.trim_end_matches('\\');

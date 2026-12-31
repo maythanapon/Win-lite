@@ -5,7 +5,7 @@ A lightweight, standalone file explorer for Windows 10 and 11, written in Rust.
 This is a fork of [Win-lite](https://github.com/Watchdogitsme/Win-lite) by Watchdogitsme. It keeps only Rust Explorer.
 The taskbar, Start menu, search, settings app and installer are removed.
 
-My Explorer runs as an ordinary app. It does not replace File Explorer, change folder associations or start with Windows.
+My Explorer runs as an ordinary app. It does not start with Windows, and it changes folder associations only if you [ask it to](#open-folders-with-my-explorer).
 
 ## Build
 
@@ -23,6 +23,16 @@ The app is `target\release\my-explorer.exe`. It takes an optional folder:
 .\target\release\my-explorer.exe --select "C:\Some\File.txt"
 .\target\release\my-explorer.exe --new-window
 ```
+
+## Open folders with My Explorer
+
+After a release build, this makes folders and drives open in My Explorer for the current user. It needs no administrator rights.
+
+```powershell
+.\rust-explorer\scripts\default-folder-app.ps1
+```
+
+Add `-Restore` to give them back to File Explorer. The script copies the app to `%LOCALAPPDATA%\Programs\MyExplorer`, so run it again after each build. Win+E, Control Panel, and "Show in folder" in other apps still open File Explorer.
 
 ## Settings
 
