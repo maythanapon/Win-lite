@@ -32,7 +32,7 @@ After a release build, this makes folders and drives open in My Explorer for the
 .\rust-explorer\scripts\default-folder-app.ps1
 ```
 
-Add `-Restore` to give them back to File Explorer. The script copies the app to `%LOCALAPPDATA%\Programs\MyExplorer`, so run it again after each build. Win+E, Control Panel, and "Show in folder" in other apps still open File Explorer.
+Add `-Restore` to give them back to File Explorer. The script copies the app to `%LOCALAPPDATA%\Programs\MyExplorer`, so run it again after each build. Win+E, Control Panel, and "Show in folder" in other apps still open File Explorer. Inside a File Explorer window, folders open in that window as usual; right-click one and choose "Open in My Explorer" to switch.
 
 ## Settings
 
