@@ -17,8 +17,10 @@ use parking_lot::Mutex;
 use rust_explorer::archive::win::{compress_paths, extract_archive};
 use rust_explorer::archive::{archive_stem, is_supported_archive, ArchiveFormat};
 use rust_explorer::cloud::CloudState;
+use rust_explorer::columns::{Column, Columns};
 use rust_explorer::frequent::unpinned_frequent;
 use rust_explorer::frequent::win::{spawn_frequent_load, WM_EXPLORER_FREQUENT_READY};
+use rust_explorer::taken::{self, win::WM_EXPLORER_TAKEN_READY};
 use rust_explorer::this_pc::win::{spawn_downloads_load, WM_EXPLORER_DOWNLOADS_READY};
 use rust_explorer::this_pc::{CardGrid, Download};
 use rust_explorer::gesture::{
@@ -37,7 +39,7 @@ use rust_explorer::nav::{
     add_found, apply_folder_view, breadcrumb_parts, default_order_for_field, end_search, forget_found, go_back, go_forward,
     has_folder_view, in_one_folder, is_wsl_root, marquee_select_details, marquee_select_grid, maybe_extended_path,
     navigate_history, parent_location, rebuild_filtered_indices, remember_folder_view, select_range, select_single,
-    selected_entries, set_entries, set_local_utc_offset_secs,
+    selected_entries, set_entries, set_local_utc_offset_secs, uses_date_taken,
 };
 use rust_explorer::preview::win::{spawn_preview_load, WM_EXPLORER_PREVIEW_READY};
 use rust_explorer::preview::{PreviewData, PreviewKind};
@@ -260,6 +262,12 @@ const CMD_RECYCLE_RESTORE: usize = 2069;
 const CMD_RECYCLE_RESTORE_ALL: usize = 2070;
 const CMD_RECYCLE_DELETE_PERM: usize = 2071;
 const CMD_CHANGE_EXTENSION: usize = 2073;
+const CMD_SORT_TAKEN: usize = 2074;
+const CMD_COLUMN_MODIFIED: usize = 2080;
+const CMD_COLUMN_TAKEN: usize = 2081;
+const CMD_COLUMN_TYPE: usize = 2082;
+const CMD_COLUMN_SIZE: usize = 2083;
+const CMD_COLUMN_RESET: usize = 2084;
 const PANE_HDR_H: f32 = 28.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +316,8 @@ enum HitAction {
     PaneFocus(usize),
     PaneSplitter,
     ColumnSort(usize, SortField),
+    /// The left edge of a column.
+    ColumnEdge(usize, Column),
     GroupToggle(usize, String),
     DriveCard(usize, usize),
     QuickCard(usize, usize),
@@ -320,6 +330,15 @@ enum HitAction {
     ThemeSelect(ThemePreset),
     PreviewBackdrop,
     PreviewModal,
+}
+
+/// A column edge that is being dragged.
+#[derive(Clone, Copy)]
+struct ColumnDrag {
+    pane: usize,
+    column: Column,
+    start_x: i32,
+    start: Columns,
 }
 
 /// A drive, folder or file on the This PC page.
@@ -346,6 +365,8 @@ struct PaneLayoutInfo {
     view_mode: ViewMode,
     row_h: i32,
     name_col_right: i32,
+    /// Width shared by the columns, at 100% scale.
+    columns_room: f32,
     grid_cols: usize,
     grid_pad: i32,
     grid_tile_w: i32,
@@ -364,6 +385,7 @@ impl Default for PaneLayoutInfo {
             view_mode: ViewMode::Details,
             row_h: 28,
             name_col_right: 0,
+            columns_room: 0.0,
             grid_cols: 1,
             grid_pad: 10,
             grid_tile_w: 136,
@@ -437,6 +459,7 @@ struct ExplorerState {
     hover_idx: Option<usize>,
     dragging_scrollbar: Option<usize>,
     dragging_splitter: bool,
+    dragging_column: Option<ColumnDrag>,
     split_ratio: f32,
     was_minimized: bool,
     drag_candidate: Option<(i32, i32, usize, usize)>, // (x, y, pane, row)
@@ -736,6 +759,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
                 hover_idx: None,
                 dragging_scrollbar: None,
                 dragging_splitter: false,
+                dragging_column: None,
                 split_ratio: 0.5,
                 was_minimized: false,
                 drag_candidate: None,
@@ -777,6 +801,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
         }
 
         sync_watcher();
+        taken::win::start(hwnd);
         spawn_frequent_load(hwnd);
         spawn_downloads_load(hwnd);
         schedule_mem_trim(hwnd);
@@ -1111,6 +1136,22 @@ fn remember_active_view(state: &mut ExplorerState) {
     save_folder_views(&state.folder_views);
 }
 
+/// Puts the dates read since the last time into the tabs that use them.
+fn show_dates_taken(state: &mut ExplorerState) {
+    // The tabs below ask again for what they still need. A folder that was left does not.
+    taken::forget_rest();
+    let renaming = state.focus == TextFocus::InlineRename;
+    for pane in &mut state.panes.panes {
+        for tab in pane.tabs.iter_mut().filter(|tab| uses_date_taken(tab)) {
+            if tab.sort_field == SortField::Taken && !renaming {
+                rebuild_filtered_indices(tab);
+            } else {
+                taken::fill(&mut tab.entries, tab.sort_field == SortField::Taken);
+            }
+        }
+    }
+}
+
 fn schedule_mem_trim(hwnd: HWND) {
     if !hwnd.0.is_null() {
         unsafe {
@@ -1437,6 +1478,29 @@ fn open_new_tab(state: &mut ExplorerState, loc: Location, select_path: Option<&s
     pane.tabs.push(tab);
     pane.active_tab = pane.tabs.len() - 1;
     state.focus = TextFocus::None;
+}
+
+/// Selects a file in the current tab if that shows `loc`, or else in a new tab.
+fn show_file(state: &mut ExplorerState, loc: Location, path: &str) {
+    let dir_key = |loc: &Location| match loc {
+        Location::Dir(dir) => Some(dir.trim_end_matches('\\').to_lowercase()),
+        _ => None,
+    };
+    let is_here = dir_key(&state.tab().location) == dir_key(&loc);
+    if is_here && !select_matching_path(state.tab_mut(), path) {
+        // Newer than the list, or hidden by the filter.
+        let show_hidden = state.show_hidden;
+        let tab = state.tab_mut();
+        tab.filter_text.clear();
+        load_tab_contents(tab, show_hidden);
+        sync_active_search(state);
+        select_matching_path(state.tab_mut(), path);
+    } else if !is_here {
+        open_new_tab(state, loc, Some(path));
+    }
+    if let Some(row) = state.tab().focused_idx {
+        ensure_row_visible(state, row);
+    }
 }
 
 fn close_tab(state: &mut ExplorerState, idx: usize) -> bool {
@@ -2359,9 +2423,10 @@ unsafe extern "system" fn wnd_proc(
                     let guard = STATE.lock();
                     guard.as_ref().is_some_and(|s| {
                         s.dragging_splitter
+                            || s.dragging_column.is_some()
                             || s.hover_idx
                                 .and_then(|i| s.hitboxes.get(i))
-                                .is_some_and(|hb| matches!(hb.action, HitAction::PaneSplitter))
+                                .is_some_and(|hb| matches!(hb.action, HitAction::PaneSplitter | HitAction::ColumnEdge(..)))
                     })
                 };
                 if use_split_cursor {
@@ -2372,6 +2437,13 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_EXPLORER_TAKEN_READY => {
+            if let Some(state) = STATE.lock().as_mut() {
+                show_dates_taken(state);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
         }
         WM_EXPLORER_ICON_READY => {
             let _ = InvalidateRect(hwnd, None, false);
@@ -2590,7 +2662,7 @@ unsafe extern "system" fn wnd_proc(
                                 .parent()
                                 .map(|par| Location::Dir(par.to_string_lossy().to_string()))
                                 .unwrap_or(Location::ThisPc);
-                            open_new_tab(state, loc, Some(&target));
+                            show_file(state, loc, &target);
                         } else if cds.dwData == COPYDATA_OPEN_PATH {
                             let loc = if target.is_empty() || target.eq_ignore_ascii_case("This PC") {
                                 Location::ThisPc
@@ -2604,16 +2676,17 @@ unsafe extern "system" fn wnd_proc(
                         false
                     }
                 };
-                if handled {
-                    sync_watcher();
-                    if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    } else {
-                        let _ = ShowWindow(hwnd, SW_SHOW);
-                    }
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = InvalidateRect(hwnd, None, false);
+                if !handled {
+                    return LRESULT(0);
                 }
+                sync_watcher();
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(1)
         }
@@ -3253,6 +3326,12 @@ unsafe extern "system" fn wnd_proc(
                         let main_w = (width - main_left - pxf(8.0, scale)).max(40.0);
                         state.split_ratio = ((x as f32 - main_left) / main_w).clamp(0.2, 0.8);
                         need_paint = true;
+                    } else if let Some(drag) = state.dragging_column {
+                        let by = (drag.start_x - x) as f32 / dpi_scale(hwnd);
+                        let room = state.pane_layouts[drag.pane].columns_room;
+                        state.panes.panes[drag.pane].tab_mut().columns =
+                            drag.start.with_edge_moved(drag.column, by, room);
+                        need_paint = true;
                     } else if let Some(pane_idx) = state.dragging_scrollbar {
                         let layout = state.pane_layouts[pane_idx].clone();
                         let tr = layout.scroll_track_rect;
@@ -3407,6 +3486,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(state) = guard.as_mut() {
                     state.dragging_scrollbar = None;
                     state.dragging_splitter = false;
+                    state.dragging_column = None;
                     let had_marquee = state.marquee.take().is_some();
                     let had_sb_drag = state.sidebar_drag_candidate.is_some()
                         || state.sidebar_dragging_idx.is_some()
@@ -3434,6 +3514,10 @@ unsafe extern "system" fn wnd_proc(
                     if state.dragging_scrollbar.is_some() || state.dragging_splitter {
                         state.dragging_scrollbar = None;
                         state.dragging_splitter = false;
+                        release_cap = true;
+                    }
+                    if state.dragging_column.take().is_some() {
+                        remember_active_view(state);
                         release_cap = true;
                     }
                     state.drag_candidate = None;
@@ -3768,6 +3852,13 @@ unsafe extern "system" fn wnd_proc(
                                     rebuild_filtered_indices(tab);
                                 }
                                 remember_active_view(state);
+                            }
+                            HitAction::ColumnEdge(pane, column) => {
+                                state.panes.set_active_pane(pane);
+                                let start = state.tab().columns;
+                                state.dragging_column =
+                                    Some(ColumnDrag { pane, column, start_x: x, start });
+                                set_cap = true;
                             }
                             HitAction::GroupToggle(pane, key) => {
                                 state.panes.set_active_pane(pane);
@@ -4374,6 +4465,7 @@ unsafe extern "system" fn wnd_proc(
             let mut sidebar_menu_info: Option<(Option<usize>, Option<String>, usize, bool)> = None;
             let mut open_recycle_menu = false;
             let mut open_recycle_pane_menu: Option<(bool, bool)> = None;
+            let mut open_columns_menu: Option<(Columns, bool)> = None;
             let (has_selection, dir_loc, selected_paths, view_cfg, pin_label, archive_label, can_change_ext, need_paint) = {
                 let mut guard = STATE.lock();
                 if let Some(state) = guard.as_mut() {
@@ -4399,6 +4491,11 @@ unsafe extern "system" fn wnd_proc(
                             }
                             HitAction::OpenRecycleBin => {
                                 open_recycle_menu = true;
+                            }
+                            HitAction::ColumnSort(pane, _) | HitAction::ColumnEdge(pane, _) => {
+                                state.panes.set_active_pane(*pane);
+                                let is_bin = state.tab().location == Location::RecycleBin;
+                                open_columns_menu = Some((state.tab().columns, is_bin));
                             }
                             HitAction::SidebarItem(path) => {
                                 let item_path = path.clone();
@@ -4504,6 +4601,10 @@ unsafe extern "system" fn wnd_proc(
             };
             if need_paint {
                 let _ = InvalidateRect(hwnd, None, false);
+            }
+            if let Some((columns, is_bin)) = open_columns_menu {
+                show_columns_menu(hwnd, cursor_pt, columns, is_bin);
+                return LRESULT(0);
             }
             if open_recycle_menu {
                 show_recycle_bin_menu(hwnd, cursor_pt);
@@ -4705,10 +4806,11 @@ unsafe extern "system" fn wnd_proc(
                                 });
                         }
                         CMD_REFRESH => refresh_active_tab(state),
-                        CMD_SORT_NAME | CMD_SORT_MODIFIED | CMD_SORT_TYPE | CMD_SORT_SIZE => {
+                        CMD_SORT_NAME | CMD_SORT_MODIFIED | CMD_SORT_TAKEN | CMD_SORT_TYPE | CMD_SORT_SIZE => {
                             let new_field = match cmd {
                                 CMD_SORT_NAME => SortField::Name,
                                 CMD_SORT_MODIFIED => SortField::Modified,
+                                CMD_SORT_TAKEN => SortField::Taken,
                                 CMD_SORT_TYPE => SortField::Type,
                                 _ => SortField::Size,
                             };
@@ -4718,6 +4820,17 @@ unsafe extern "system" fn wnd_proc(
                                     tab.sort_field = new_field;
                                     tab.sort_order = default_order_for_field(new_field);
                                 }
+                                rebuild_filtered_indices(tab);
+                            }
+                            remember_active_view(state);
+                        }
+                        CMD_COLUMN_MODIFIED..=CMD_COLUMN_RESET => {
+                            {
+                                let tab = state.tab_mut();
+                                tab.columns = match Column::ALL.get(cmd - CMD_COLUMN_MODIFIED) {
+                                    Some(&column) => tab.columns.toggled(column),
+                                    None => Columns::default(),
+                                };
                                 rebuild_filtered_indices(tab);
                             }
                             remember_active_view(state);
@@ -5271,6 +5384,7 @@ unsafe fn show_sort_menu(
         MenuItem::header("SORT BY"),
         MenuItem::action(CMD_SORT_NAME, "Name").with_checked(field == SortField::Name),
         MenuItem::action(CMD_SORT_MODIFIED, "Modified").with_checked(field == SortField::Modified),
+        MenuItem::action(CMD_SORT_TAKEN, "Date taken").with_checked(field == SortField::Taken),
         MenuItem::action(CMD_SORT_TYPE, "Type").with_checked(field == SortField::Type),
         MenuItem::action(CMD_SORT_SIZE, "Size").with_checked(field == SortField::Size),
         MenuItem::separator(),
@@ -5406,6 +5520,24 @@ unsafe fn show_more_menu(
         .with_glyph("\u{E790}"),
     ];
     show_explorer_menu(hwnd, pt, MenuAlign::TopRight, &items);
+}
+
+unsafe fn show_columns_menu(hwnd: HWND, pt: POINT, columns: Columns, is_bin: bool) {
+    let item = |cmd, label, column| MenuItem::action(cmd, label).with_checked(columns.shows(column));
+    let mut items = vec![item(CMD_COLUMN_MODIFIED, "Date modified", Column::Modified)];
+    if is_bin {
+        items = vec![
+            item(CMD_COLUMN_MODIFIED, "Date deleted", Column::Modified),
+            item(CMD_COLUMN_TYPE, "Original location", Column::Type),
+        ];
+    } else {
+        items.push(item(CMD_COLUMN_TAKEN, "Date taken", Column::Taken));
+        items.push(item(CMD_COLUMN_TYPE, "Type", Column::Type));
+    }
+    items.push(item(CMD_COLUMN_SIZE, "Size", Column::Size));
+    items.push(MenuItem::separator());
+    items.push(MenuItem::action(CMD_COLUMN_RESET, "Reset columns"));
+    show_explorer_menu(hwnd, pt, MenuAlign::TopLeft, &items);
 }
 
 unsafe fn show_recycle_bin_menu(hwnd: HWND, pt: POINT) {
@@ -5611,6 +5743,7 @@ struct PaneSnap {
     sort_order: SortOrder,
     group_by: GroupBy,
     view_mode: ViewMode,
+    columns: Columns,
     entries: Arc<Vec<FileEntry>>,
     filtered_indices: Vec<usize>,
     display_rows: Vec<DisplayRow>,
@@ -5629,6 +5762,7 @@ impl PaneSnap {
             sort_order: SortOrder::Asc,
             group_by: GroupBy::None,
             view_mode: ViewMode::Details,
+            columns: Columns::default(),
             entries: Arc::default(),
             filtered_indices: Vec::new(),
             display_rows: Vec::new(),
@@ -5642,6 +5776,8 @@ impl PaneSnap {
 
 struct PaintSnapshot {
     icons: Arc<AsyncIconStore>,
+    /// Photos on screen whose date taken is not known.
+    undated: RefCell<Vec<taken::Job>>,
     tabs: Vec<TabSnap>,
     can_back: bool,
     can_forward: bool,
@@ -6033,16 +6169,19 @@ fn paint_pane(
         }
     } else if pane_snap.view_mode == ViewMode::Details {
         let col_w = (pane_right - pane_left).max(180.0);
-        let compact = col_w < pxf(460.0, scale);
-        let w_size = pxf(78.0, scale);
-        let w_type = if compact { 0.0 } else { pxf(142.0, scale) };
-        let w_date = if compact { pxf(118.0, scale) } else { pxf(136.0, scale) };
-        let w_name = (col_w - w_size - w_type - w_date).max(90.0);
-
+        layout.columns_room = col_w / scale;
+        let columns = pane_snap.columns.fit(layout.columns_room);
+        let w_name = (col_w - columns.total() * scale).max(90.0);
         let x_name = pane_left + pxf(10.0, scale);
-        let x_date = pane_left + w_name;
-        let x_type = x_date + w_date;
-        let x_size = x_type + w_type;
+        let x_after_name = pane_left + w_name;
+        // Column, left and width.
+        let mut cells: Vec<(Column, f32, f32)> = Vec::new();
+        let mut x = x_after_name;
+        for column in Column::ALL.into_iter().filter(|c| columns.shows(*c)) {
+            let w = f32::from(columns.width(column)) * scale;
+            cells.push((column, x, w));
+            x += w;
+        }
 
         let hdr_strip = RectF::new(
             pane_rect.x + pxf(8.0, scale),
@@ -6063,14 +6202,17 @@ fn paint_pane(
         } else {
             "Type".to_string()
         };
-        let mut cols: Vec<(&str, SortField, f32, f32)> = vec![
-            ("Name", SortField::Name, x_name, x_date),
-            (&date_col_lbl, SortField::Modified, x_date, x_type),
-        ];
-        if !compact {
-            cols.push((&type_col_lbl, SortField::Type, x_type, x_size));
+        let mut cols: Vec<(&str, SortField, f32, f32)> =
+            vec![("Name", SortField::Name, x_name, x_after_name)];
+        for &(column, l, w) in &cells {
+            let (title, field) = match column {
+                Column::Modified => (date_col_lbl.as_str(), SortField::Modified),
+                Column::Taken => ("Date taken", SortField::Taken),
+                Column::Type => (type_col_lbl.as_str(), SortField::Type),
+                Column::Size => ("Size", SortField::Size),
+            };
+            cols.push((title, field, l, l + w));
         }
-        cols.push(("Size", SortField::Size, x_size, pane_right));
 
         for (title, field, l, right_x) in cols {
             let crc = RectF::new(l, content_top, (right_x - l).max(20.0), col_hdr_h);
@@ -6094,11 +6236,20 @@ fn paint_pane(
                 action: HitAction::ColumnSort(pane_idx, field),
             });
         }
+        for &(column, l, _) in &cells {
+            let line_y = content_top + pxf(8.0, scale);
+            r.draw_line(l, line_y, l, content_top + col_hdr_h - pxf(8.0, scale), col_hairline, 1.0);
+            let grip = pxf(4.0, scale);
+            new_hitboxes.push(HitRect {
+                rect: RectF::new(l - grip, content_top, grip * 2.0, col_hdr_h).to_rect(),
+                action: HitAction::ColumnEdge(pane_idx, column),
+            });
+        }
 
         let list_top = content_top + col_hdr_h + pxf(2.0, scale);
         let list_h = (pane_bottom - list_top).max(1.0);
         layout.list_bounds = RectF::new(pane_left, list_top, (pane_right - pane_left).max(1.0), list_h).to_rect();
-        layout.name_col_right = x_date.round() as i32;
+        layout.name_col_right = x_after_name.round() as i32;
         layout.content_total_h = (pane_snap.display_rows.len() as i32) * row_h;
         layout.content_view_h = list_h as i32;
         let max_scroll = (layout.content_total_h - layout.content_view_h).max(0);
@@ -6243,7 +6394,7 @@ fn paint_pane(
                         let name_rc = RectF::new(
                             name_left,
                             y,
-                            (x_date - pxf(10.0, scale) - name_left).max(40.0),
+                            (x_after_name - pxf(10.0, scale) - name_left).max(40.0),
                             row_h as f32,
                         );
                         let name_rc = draw_cloud_state(r, entry, name_rc, Align::Right, snap.zoom_scale, col_accent, scale);
@@ -6268,37 +6419,23 @@ fn paint_pane(
                             draw_name_and_folder(r, entry, name_rc, name_font, col_text, col_muted, scale);
                         }
 
-                        r.draw_text(
-                            &entry.modified_str,
-                            RectF::new(x_date + pxf(6.0, scale), y, w_date - pxf(12.0, scale), row_h as f32),
-                            meta_font,
-                            FontKind::Regular,
-                            Align::Left,
-                            col_muted,
-                            true,
-                        );
-                        if !compact {
-                            r.draw_text(
-                                &entry.type_label,
-                                RectF::new(x_type + pxf(6.0, scale), y, w_type - pxf(12.0, scale), row_h as f32),
-                                meta_font,
-                                FontKind::Regular,
-                                Align::Left,
-                                col_muted,
-                                true,
-                            );
-                        }
-                        if !entry.is_dir {
-                            let sz_s = format_size(entry.size);
-                            r.draw_text(
-                                &sz_s,
-                                RectF::new(x_size, y, (pane_right - x_size - pxf(10.0, scale)).max(20.0), row_h as f32),
-                                meta_font,
-                                FontKind::Regular,
-                                Align::Right,
-                                col_muted,
-                                false,
-                            );
+                        for &(column, l, w) in &cells {
+                            let text = match column {
+                                Column::Modified => entry.modified_str.clone(),
+                                Column::Taken => match entry.taken {
+                                    Some(secs) => format_unix_timestamp(secs),
+                                    None => {
+                                        snap.undated.borrow_mut().extend(taken::job(entry));
+                                        String::new()
+                                    }
+                                },
+                                Column::Type => entry.type_label.clone(),
+                                Column::Size if entry.is_dir => String::new(),
+                                Column::Size => format_size(entry.size),
+                            };
+                            let align = if column == Column::Size { Align::Right } else { Align::Left };
+                            let rc = RectF::new(l + pxf(6.0, scale), y, w - pxf(14.0, scale), row_h as f32);
+                            r.draw_text(&text, rc, meta_font, FontKind::Regular, align, col_muted, true);
                         }
 
                         new_hitboxes.push(HitRect {
@@ -7594,6 +7731,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                 sort_order: t.sort_order,
                 group_by: t.group_by,
                 view_mode: t.view_mode,
+                columns: t.columns,
                 entries: Arc::clone(&t.entries),
                 filtered_indices: t.filtered_indices.clone(),
                 display_rows: t.display_rows.clone(),
@@ -7606,6 +7744,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
 
         PaintSnapshot {
             icons: Arc::clone(&state.icons),
+            undated: RefCell::default(),
             tabs,
             can_back: !tab.back_stack.is_empty(),
             can_forward: !tab.forward_stack.is_empty(),
@@ -9037,6 +9176,12 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                 )),
                 _ => {}
             }
+            if active_snap.sort_field == SortField::Taken {
+                match taken::left() {
+                    0 => {}
+                    left => parts.push(format!("Reading dates taken, {left} left")),
+                }
+            }
             if sel_count > 0 {
                 parts.push(format!("{} selected ({})", sel_count, format_size(sel_bytes)));
             }
@@ -9151,6 +9296,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
         }
 
         r.set_bitmap_capacity(snap.icons.end_frame() + 64);
+        taken::show(snap.undated.take());
         let _ = r.end_draw();
     });
 

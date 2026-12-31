@@ -1099,6 +1099,7 @@ pub mod win {
                 is_hidden: false,
                 found_in: None,
                 cloud: None,
+                taken: None,
             });
         }
         Ok(out)

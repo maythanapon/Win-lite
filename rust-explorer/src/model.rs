@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use crate::cloud::CloudState;
+use crate::columns::Columns;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -129,6 +130,8 @@ pub struct FileEntry {
     pub found_in: Option<String>,
     /// `None` outside cloud folders.
     pub cloud: Option<CloudState>,
+    /// When a photo was taken, in seconds since 1970 on the camera's clock. See `crate::taken`.
+    pub taken: Option<i64>,
 }
 
 /// The search below the open folder that belongs to the text in the search box.
@@ -156,6 +159,7 @@ pub struct DriveInfo {
 pub enum SortField {
     Name,
     Modified,
+    Taken,
     Type,
     Size,
 }
@@ -194,6 +198,7 @@ impl SortField {
         match self {
             SortField::Name => "name",
             SortField::Modified => "modified",
+            SortField::Taken => "taken",
             SortField::Type => "type",
             SortField::Size => "size",
         }
@@ -202,6 +207,7 @@ impl SortField {
     pub fn parse(s: &str) -> Self {
         match s {
             "modified" => SortField::Modified,
+            "taken" => SortField::Taken,
             "type" => SortField::Type,
             "size" => SortField::Size,
             _ => SortField::Name,
@@ -261,6 +267,7 @@ pub struct FolderView {
     pub sort_field: SortField,
     pub sort_order: SortOrder,
     pub group_by: GroupBy,
+    pub columns: Columns,
 }
 
 pub type FolderViews = std::collections::HashMap<String, FolderView>;
@@ -285,6 +292,7 @@ pub struct TabState {
     pub group_by: GroupBy,
     pub collapsed_groups: HashSet<String>,
     pub view_mode: ViewMode,
+    pub columns: Columns,
     pub error_banner: Option<String>,
 }
 
@@ -309,6 +317,7 @@ impl TabState {
             group_by,
             collapsed_groups: HashSet::new(),
             view_mode: ViewMode::Details,
+            columns: Columns::default(),
             error_banner: None,
         }
     }
@@ -1201,12 +1210,13 @@ pub fn folder_views_to_json(map: &FolderViews) -> String {
         let view = map[*k];
         let comma = if i + 1 < keys.len() { "," } else { "" };
         out.push_str(&format!(
-            "  {{\"key\": \"{}\", \"view_mode\": \"{}\", \"sort_field\": \"{}\", \"sort_order\": \"{}\", \"group_by\": \"{}\"}}{comma}\n",
+            "  {{\"key\": \"{}\", \"view_mode\": \"{}\", \"sort_field\": \"{}\", \"sort_order\": \"{}\", \"group_by\": \"{}\", \"columns\": \"{}\"}}{comma}\n",
             json_escape(k),
             view.view_mode.as_str(),
             view.sort_field.as_str(),
             view.sort_order.as_str(),
-            view.group_by.as_str()
+            view.group_by.as_str(),
+            view.columns.to_text()
         ));
     }
     out.push_str("]\n");
@@ -1227,6 +1237,8 @@ pub fn folder_views_from_json(raw: &str) -> Option<FolderViews> {
             sort_field: SortField::parse(text("sort_field")?),
             sort_order: SortOrder::parse(text("sort_order")?),
             group_by: GroupBy::parse(text("group_by")?),
+            // Missing in files from before columns could be changed.
+            columns: text("columns").and_then(Columns::parse).unwrap_or_default(),
         };
         map.insert(key.to_string(), view);
     }
@@ -1490,6 +1502,7 @@ mod tests {
                 sort_field: SortField::Modified,
                 sort_order: SortOrder::Desc,
                 group_by: GroupBy::Type,
+                columns: Columns::default().toggled(crate::columns::Column::Taken),
             },
         );
         map.insert(
@@ -1499,10 +1512,15 @@ mod tests {
                 sort_field: SortField::Size,
                 sort_order: SortOrder::Asc,
                 group_by: GroupBy::None,
+                columns: Columns::default(),
             },
         );
         let parsed = folder_views_from_json(&folder_views_to_json(&map));
         assert_eq!(parsed, Some(map));
+
+        let old = r#"[{"key": "c:\\a", "view_mode": "list", "sort_field": "taken", "sort_order": "asc", "group_by": "none"}]"#;
+        let old = folder_views_from_json(old).unwrap()["c:\\a"];
+        assert_eq!((old.sort_field, old.columns), (SortField::Taken, Columns::default()));
 
         let empty = FolderViews::new();
         assert_eq!(folder_views_from_json(&folder_views_to_json(&empty)), Some(empty));

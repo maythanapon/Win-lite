@@ -1,3 +1,4 @@
+use crate::columns::{Column, Columns};
 use crate::model::{
     civil_from_days, DisplayRow, FileEntry, FolderView, FolderViews, GroupBy, Location, SortField,
     SortOrder, TabState, ViewMode,
@@ -66,12 +67,14 @@ pub fn apply_folder_view(tab: &mut TabState, views: &FolderViews) {
             sort_field,
             sort_order,
             group_by,
+            columns: Columns::default(),
         }
     });
     tab.view_mode = view.view_mode;
     tab.sort_field = view.sort_field;
     tab.sort_order = view.sort_order;
     tab.group_by = view.group_by;
+    tab.columns = view.columns;
     tab.collapsed_groups.clear();
 }
 
@@ -87,6 +90,7 @@ pub fn remember_folder_view(tab: &TabState, views: &mut FolderViews) {
             sort_field: tab.sort_field,
             sort_order: tab.sort_order,
             group_by: tab.group_by,
+            columns: tab.columns,
         },
     );
 }
@@ -108,7 +112,7 @@ pub fn default_sort_for_location(loc: &Location) -> (SortField, SortOrder) {
 
 pub fn default_order_for_field(field: SortField) -> SortOrder {
     match field {
-        SortField::Modified | SortField::Size => SortOrder::Desc,
+        SortField::Modified | SortField::Taken | SortField::Size => SortOrder::Desc,
         SortField::Name | SortField::Type => SortOrder::Asc,
     }
 }
@@ -383,6 +387,14 @@ fn cmp_entries(a: &FileEntry, b: &FileEntry, field: SortField, order: SortOrder)
             let ord = if order == SortOrder::Desc { ord.reverse() } else { ord };
             ord.then_with(|| natural_cmp(&a.name, &b.name))
         }
+        SortField::Taken => {
+            let ord = match (a.taken, b.taken) {
+                (Some(a), Some(b)) if order == SortOrder::Desc => b.cmp(&a),
+                // Without a date: last, whatever the order.
+                (a, b) => a.is_none().cmp(&b.is_none()).then(a.cmp(&b)),
+            };
+            ord.then_with(|| natural_cmp(&a.name, &b.name))
+        }
         SortField::Type => {
             let ord = a
                 .type_label
@@ -488,7 +500,16 @@ pub fn rebuild_filtered_indices(tab: &mut TabState) {
     rebuild_filtered_indices_at(tab, now_secs);
 }
 
+/// Whether this folder shows, or is sorted by, when photos were taken.
+pub fn uses_date_taken(tab: &TabState) -> bool {
+    matches!(tab.location, Location::Dir(_))
+        && (tab.columns.shows(Column::Taken) || tab.sort_field == SortField::Taken)
+}
+
 pub fn rebuild_filtered_indices_at(tab: &mut TabState, now_secs: i64) {
+    if uses_date_taken(tab) {
+        crate::taken::fill(&mut tab.entries, tab.sort_field == SortField::Taken);
+    }
     let entry_at = |row: &usize| tab.filtered_indices.get(*row).copied();
     let selected: HashSet<usize> = tab.selected.iter().filter_map(entry_at).collect();
     let focused = tab.focused_idx.as_ref().and_then(entry_at);
@@ -926,7 +947,25 @@ mod tests {
             is_hidden: false,
             found_in: None,
             cloud: None,
+            taken: None,
         }
+    }
+
+    #[test]
+    fn sorting_by_date_taken_puts_files_without_one_last() {
+        let mut tab = TabState::new(Location::Dir("C:\\test".into()));
+        let photo = |name: &str, taken| FileEntry { taken, ..entry(name, false, 1) };
+        tab.entries = vec![photo("b", None), photo("old", Some(1)), photo("new", Some(9)), photo("a", None)].into();
+        tab.sort_field = SortField::Taken;
+        let names = |tab: &TabState| -> Vec<String> {
+            tab.filtered_indices.iter().map(|&i| tab.entries[i].name.clone()).collect()
+        };
+        tab.sort_order = SortOrder::Desc;
+        rebuild_filtered_indices(&mut tab);
+        assert_eq!(names(&tab), ["new", "old", "a", "b"]);
+        tab.sort_order = SortOrder::Asc;
+        rebuild_filtered_indices(&mut tab);
+        assert_eq!(names(&tab), ["old", "new", "a", "b"]);
     }
 
     #[test]

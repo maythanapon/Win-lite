@@ -343,6 +343,7 @@ pub fn read_dir_entries(path: &str, show_hidden: bool) -> Result<Vec<FileEntry>,
                 is_hidden: false,
                 found_in: None,
                 cloud: None,
+                taken: None,
             })
             .collect());
     }
@@ -416,6 +417,7 @@ pub fn file_entry(
         is_hidden,
         found_in: None,
         cloud: if in_cloud { cloud_state(attrs, is_dir) } else { None },
+        taken: None,
     })
 }
 

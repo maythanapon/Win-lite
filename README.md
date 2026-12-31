@@ -32,7 +32,7 @@ After a release build, this makes folders, drives and Win+E open in My Explorer 
 .\rust-explorer\scripts\default-folder-app.ps1
 ```
 
-Add `-Restore` to give them back to File Explorer. The script copies the app to `%LOCALAPPDATA%\Programs\MyExplorer`, so run it again after each build. Control Panel and "Show in folder" in other apps still open File Explorer. Inside a File Explorer window, folders open in that window as usual; right-click one and choose "Open in My Explorer" to switch.
+Add `-Restore` to give them back to File Explorer. The script copies the app to `%LOCALAPPDATA%\Programs\MyExplorer`, so run it again after each build. "Show in folder" in most other apps opens My Explorer with the file selected; apps that start `explorer.exe` themselves still open File Explorer, and so does Control Panel. Inside a File Explorer window, folders open in that window as usual; right-click one and choose "Open in My Explorer" to switch.
 
 ## Settings
 
@@ -46,6 +46,12 @@ Settings are JSON files in `%LOCALAPPDATA%\MyExplorer`, separate from Win-lite's
 - `Alt+Left` / `Alt+Right` / `Alt+Up`: back / forward / up
 - `Ctrl+Shift+N` / `F2` / `F5`: new folder / rename / refresh
 - `Del` / `Shift+Del`: move to Recycle Bin / delete permanently
+
+## Columns in Details
+
+Drag the line between two column headers to change the widths. Right-click the headers to choose columns or reset them. Each folder remembers its own.
+
+"Date taken" is read from photos on this device only, so it never downloads anything. Sorting a big folder by it takes a while the first time; the dates are then kept in `dates_taken.txt` with the settings.
 
 ## Cloud files
 
