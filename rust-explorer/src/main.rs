@@ -5,6 +5,8 @@ mod d2d;
 #[cfg(windows)]
 mod fs_win;
 #[cfg(windows)]
+mod search;
+#[cfg(windows)]
 mod shell_menu;
 #[cfg(windows)]
 mod ui;

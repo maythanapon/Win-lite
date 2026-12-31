@@ -1097,6 +1097,7 @@ pub mod win {
                 type_label: orig_dir,
                 extension,
                 is_hidden: false,
+                found_in: None,
             });
         }
         Ok(out)

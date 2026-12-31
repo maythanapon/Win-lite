@@ -4,6 +4,7 @@ use crate::model::{
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -398,7 +399,87 @@ fn cmp_entries(a: &FileEntry, b: &FileEntry, field: SortField, order: SortOrder)
     }
 }
 
-/// Sorts & optionally groups entries and filters by substring in `filter_text`.
+/// Changes the entries and keeps the same files selected.
+fn change_entries(tab: &mut TabState, change: impl FnOnce(&mut Vec<FileEntry>)) {
+    let path_at = |row: &usize| {
+        let ei = *tab.filtered_indices.get(*row)?;
+        Some(tab.entries.get(ei)?.path.to_lowercase())
+    };
+    let selected: HashSet<String> = tab.selected.iter().filter_map(path_at).collect();
+    let focused = tab.focused_idx.as_ref().and_then(path_at);
+    let anchor = tab.anchor_idx.as_ref().and_then(path_at);
+
+    change(Arc::make_mut(&mut tab.entries));
+    tab.filtered_indices.clear();
+    rebuild_filtered_indices(tab);
+    if selected.is_empty() && focused.is_none() && anchor.is_none() {
+        return;
+    }
+    for (row, &ei) in tab.filtered_indices.iter().enumerate() {
+        let path = Some(tab.entries[ei].path.to_lowercase());
+        if path.as_ref().is_some_and(|p| selected.contains(p)) {
+            tab.selected.insert(row);
+        }
+        if path == focused {
+            tab.focused_idx = Some(row);
+        }
+        if path == anchor {
+            tab.anchor_idx = Some(row);
+        }
+    }
+    let first = tab.selected.iter().min().copied();
+    tab.focused_idx = tab.focused_idx.or(first);
+    tab.anchor_idx = tab.anchor_idx.or(first);
+}
+
+/// Shows what the open folder holds now. Search results from the folders below stay.
+pub fn set_entries(tab: &mut TabState, entries: Vec<FileEntry>) {
+    let searching = tab.search.is_some();
+    change_entries(tab, |shown| {
+        let old = std::mem::replace(shown, entries);
+        shown.extend(old.into_iter().filter(|e| searching && e.found_in.is_some()));
+    });
+}
+
+/// Adds search results. Those of an earlier search stay until this one is done, so that the list
+/// does not empty and fill again on every key.
+pub fn add_found(tab: &mut TabState, found: Vec<FileEntry>, done: bool) {
+    let Some(search) = tab.search.as_mut() else {
+        return;
+    };
+    search.found.extend(found.iter().map(|e| e.path.clone()));
+    search.done = done;
+    if found.is_empty() && !done {
+        return;
+    }
+    let known = search.found.clone();
+    let new: HashSet<String> = found.iter().map(|e| e.path.clone()).collect();
+    change_entries(tab, |shown| {
+        shown.retain(|e| {
+            e.found_in.is_none() || (!new.contains(&e.path) && (!done || known.contains(&e.path)))
+        });
+        shown.extend(found);
+    });
+}
+
+/// Removes search results that are gone from the disk.
+pub fn forget_found(tab: &mut TabState, gone: &[String]) {
+    if !gone.is_empty() {
+        change_entries(tab, |shown| {
+            shown.retain(|e| e.found_in.is_none() || !gone.contains(&e.path));
+        });
+    }
+}
+
+/// Stops the search below the open folder and removes its results.
+pub fn end_search(tab: &mut TabState) {
+    if tab.search.take().is_some() {
+        change_entries(tab, |shown| shown.retain(|e| e.found_in.is_none()));
+    }
+}
+
+/// Sorts & optionally groups entries and filters by substring in `filter_text`. The same files
+/// stay selected.
 pub fn rebuild_filtered_indices(tab: &mut TabState) {
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -408,12 +489,23 @@ pub fn rebuild_filtered_indices(tab: &mut TabState) {
 }
 
 pub fn rebuild_filtered_indices_at(tab: &mut TabState, now_secs: i64) {
+    let entry_at = |row: &usize| tab.filtered_indices.get(*row).copied();
+    let selected: HashSet<usize> = tab.selected.iter().filter_map(entry_at).collect();
+    let focused = tab.focused_idx.as_ref().and_then(entry_at);
+    let anchor = tab.anchor_idx.as_ref().and_then(entry_at);
+
     let filter_lower = tab.filter_text.trim().to_lowercase();
     let mut indices: Vec<usize> = tab
         .entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| filter_lower.is_empty() || e.name_lower.contains(&filter_lower))
+        .filter(|(_, e)| {
+            if filter_lower.is_empty() {
+                e.found_in.is_none()
+            } else {
+                e.name_lower.contains(&filter_lower)
+            }
+        })
         .map(|(i, _)| i)
         .collect();
 
@@ -500,12 +592,22 @@ pub fn rebuild_filtered_indices_at(tab: &mut TabState, now_secs: i64) {
         tab.display_rows = display_rows;
     }
 
-    tab.selected.retain(|idx| *idx < tab.filtered_indices.len());
-    if let Some(f) = tab.focused_idx {
-        if f >= tab.filtered_indices.len() {
-            tab.focused_idx = tab.filtered_indices.len().checked_sub(1);
-        }
-    }
+    let rows = tab.filtered_indices.iter().enumerate();
+    tab.selected = rows.filter(|(_, ei)| selected.contains(ei)).map(|(row, _)| row).collect();
+    let row_of = |ei: usize| tab.filtered_indices.iter().position(|&other| other == ei);
+    tab.focused_idx = focused.and_then(row_of);
+    tab.anchor_idx = anchor.and_then(row_of);
+}
+
+/// Forgets what belonged to the folder the tab was showing.
+fn leave_folder(tab: &mut TabState) {
+    tab.selected.clear();
+    tab.anchor_idx = None;
+    tab.focused_idx = None;
+    tab.scroll_y = 0;
+    tab.filter_text.clear();
+    tab.search = None;
+    tab.collapsed_groups.clear();
 }
 
 /// Pushes a new location onto the tab's history stacks.
@@ -516,12 +618,7 @@ pub fn navigate_history(tab: &mut TabState, target: Location) {
     let old = std::mem::replace(&mut tab.location, target);
     tab.back_stack.push(old);
     tab.forward_stack.clear();
-    tab.selected.clear();
-    tab.anchor_idx = None;
-    tab.focused_idx = None;
-    tab.scroll_y = 0;
-    tab.filter_text.clear();
-    tab.collapsed_groups.clear();
+    leave_folder(tab);
 }
 
 pub fn go_back(tab: &mut TabState) -> bool {
@@ -530,12 +627,7 @@ pub fn go_back(tab: &mut TabState) -> bool {
     };
     let cur = std::mem::replace(&mut tab.location, prev);
     tab.forward_stack.push(cur);
-    tab.selected.clear();
-    tab.anchor_idx = None;
-    tab.focused_idx = None;
-    tab.scroll_y = 0;
-    tab.filter_text.clear();
-    tab.collapsed_groups.clear();
+    leave_folder(tab);
     true
 }
 
@@ -545,12 +637,7 @@ pub fn go_forward(tab: &mut TabState) -> bool {
     };
     let cur = std::mem::replace(&mut tab.location, next);
     tab.back_stack.push(cur);
-    tab.selected.clear();
-    tab.anchor_idx = None;
-    tab.focused_idx = None;
-    tab.scroll_y = 0;
-    tab.filter_text.clear();
-    tab.collapsed_groups.clear();
+    leave_folder(tab);
     true
 }
 
@@ -621,6 +708,12 @@ pub fn one_per_drive(paths: &[String]) -> Vec<String> {
         .filter(|p| seen.insert(drive_or_share_root(p)))
         .cloned()
         .collect()
+}
+
+/// Whether all paths sit directly in the same folder.
+pub fn in_one_folder(paths: &[String]) -> bool {
+    let parent = |p: &String| Some(p.rsplit_once('\\')?.0.to_lowercase());
+    paths.windows(2).all(|pair| parent(&pair[0]) == parent(&pair[1]))
 }
 
 /// Returns true if `src`'s immediate parent directory equals `dest_dir` (case-insensitive).
@@ -831,6 +924,7 @@ mod tests {
             type_label: if is_dir { "File folder".into() } else { "Text Document".into() },
             extension: String::new(),
             is_hidden: false,
+            found_in: None,
         }
     }
 
@@ -893,6 +987,88 @@ mod tests {
             parent_location(&Location::Dir("C:\\".into())),
             Some(Location::ThisPc)
         );
+    }
+
+    #[test]
+    fn sorting_and_filtering_keep_the_same_files_selected() {
+        let mut tab = TabState::new(Location::Dir("C:\\test".into()));
+        tab.entries = vec![entry("a.txt", false, 1), entry("b.txt", false, 9), entry("c.txt", false, 5)].into();
+        rebuild_filtered_indices(&mut tab);
+        select_single(&mut tab, 1);
+        let picked = |tab: &TabState| {
+            selected_entries(tab).iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(picked(&tab), ["b.txt"]);
+
+        tab.sort_field = SortField::Size;
+        tab.sort_order = SortOrder::Desc;
+        rebuild_filtered_indices(&mut tab);
+        assert_eq!((picked(&tab), tab.focused_idx), (vec!["b.txt".to_string()], Some(0)));
+
+        tab.filter_text = "a".into();
+        rebuild_filtered_indices(&mut tab);
+        assert_eq!((picked(&tab), tab.focused_idx), (Vec::new(), None));
+    }
+
+    fn found(name: &str, folder: &str) -> FileEntry {
+        FileEntry {
+            path: format!("C:\\test\\{folder}\\{name}"),
+            found_in: Some(folder.to_string()),
+            ..entry(name, false, 1)
+        }
+    }
+
+    fn start_search(tab: &mut TabState, text: &str) {
+        tab.filter_text = text.into();
+        tab.search = Some(crate::model::FolderSearch {
+            text: text.into(),
+            run: Arc::new(()),
+            found: HashSet::new(),
+            done: false,
+            limited: false,
+        });
+        rebuild_filtered_indices(tab);
+    }
+
+    fn shown(tab: &TabState) -> Vec<&str> {
+        tab.filtered_indices.iter().map(|&ei| tab.entries[ei].name.as_str()).collect()
+    }
+
+    #[test]
+    fn found_files_join_the_list_and_leave_with_the_search() {
+        let mut tab = TabState::new(Location::Dir("C:\\test".into()));
+        set_entries(&mut tab, vec![entry("ab.txt", false, 1), entry("zz.txt", false, 1)]);
+        start_search(&mut tab, "a");
+        select_single(&mut tab, 0);
+        add_found(&mut tab, vec![found("a1.txt", "x"), found("a2.txt", "y")], false);
+        assert_eq!(shown(&tab), ["a1.txt", "a2.txt", "ab.txt"]);
+        assert_eq!(selected_entries(&tab)[0].name, "ab.txt");
+
+        // The folder itself changes while the results are shown.
+        set_entries(&mut tab, vec![entry("ab.txt", false, 1), entry("ac.txt", false, 1)]);
+        assert_eq!(shown(&tab), ["a1.txt", "a2.txt", "ab.txt", "ac.txt"]);
+
+        tab.filter_text.clear();
+        rebuild_filtered_indices(&mut tab);
+        end_search(&mut tab);
+        assert_eq!(shown(&tab), ["ab.txt", "ac.txt"]);
+        assert_eq!(tab.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_new_search_replaces_the_old_results_only_when_done() {
+        let mut tab = TabState::new(Location::Dir("C:\\test".into()));
+        start_search(&mut tab, "a");
+        add_found(&mut tab, vec![found("a1.txt", "x"), found("a2.txt", "x")], true);
+
+        start_search(&mut tab, "a");
+        add_found(&mut tab, vec![found("a2.txt", "x"), found("a3.txt", "x")], false);
+        assert_eq!(shown(&tab), ["a1.txt", "a2.txt", "a3.txt"]);
+        add_found(&mut tab, Vec::new(), true);
+        assert_eq!(shown(&tab), ["a2.txt", "a3.txt"]);
+
+        forget_found(&mut tab, &["C:\\test\\x\\a2.txt".to_string()]);
+        assert_eq!(shown(&tab), ["a3.txt"]);
     }
 
     #[test]

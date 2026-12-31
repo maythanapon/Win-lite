@@ -5,7 +5,7 @@ use rust_explorer::model::{
     DriveInfo, FileEntry,
 };
 use rust_explorer::nav::{
-    is_wsl_root, maybe_extended_path, one_per_drive, strip_extended_length_prefix, wsl_root_prefix,
+    in_one_folder, is_wsl_root, maybe_extended_path, one_per_drive, strip_extended_length_prefix, wsl_root_prefix,
 };
 use rust_explorer::preview::win::{extract_shell_item_image, hbitmap_to_pbgra};
 use rust_explorer::preview::BoundedLruCache;
@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
-use windows::core::{implement, PCSTR, PCWSTR, PWSTR};
+use windows::core::{implement, Interface, GUID, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, ERROR_NO_MORE_ITEMS,
     HANDLE, HGLOBAL, HWND, LPARAM, POINT, POINTL, S_FALSE, S_OK, WPARAM,
@@ -55,6 +55,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
+    BHID_DataObject, SHCreateShellItemArrayFromIDLists,
     DragQueryFileW, IShellFolder, SHBindToParent, SHCreateDataObject, SHGetFileInfoW,
     SHParseDisplayName, ShellExecuteExW, ShellExecuteW, DROPFILES, HDROP, SEE_MASK_INVOKEIDLIST,
     SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
@@ -339,6 +340,7 @@ pub fn read_dir_entries(path: &str, show_hidden: bool) -> Result<Vec<FileEntry>,
                 type_label: "WSL Distribution".to_string(),
                 extension: String::new(),
                 is_hidden: false,
+                found_in: None,
             })
             .collect());
     }
@@ -349,60 +351,63 @@ pub fn read_dir_entries(path: &str, show_hidden: bool) -> Result<Vec<FileEntry>,
     let mut out = Vec::new();
 
     for item in rd.flatten() {
-        let name = item.file_name().to_string_lossy().to_string();
-        let full_path = strip_extended_length_prefix(&item.path().to_string_lossy());
-        let ext_child = maybe_extended_path(&full_path);
-        let Ok(meta) = item.metadata().or_else(|_| fs::symlink_metadata(&ext_child)) else {
-            continue;
-        };
+        out.extend(file_entry(&item, show_hidden, tz_offset));
+    }
+    Ok(out)
+}
 
-        let attrs = meta.file_attributes();
-        let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0 || name.starts_with('.');
-        if !show_hidden && is_hidden {
-            continue;
-        }
+/// `None` if the item cannot be read, or is hidden and `show_hidden` is off.
+pub fn file_entry(item: &fs::DirEntry, show_hidden: bool, tz_offset: i64) -> Option<FileEntry> {
+    let name = item.file_name().to_string_lossy().to_string();
+    let full_path = strip_extended_length_prefix(&item.path().to_string_lossy());
+    let ext_child = maybe_extended_path(&full_path);
+    let meta = item.metadata().or_else(|_| fs::symlink_metadata(&ext_child)).ok()?;
 
-        let is_dir = meta.is_dir()
-            || (meta.file_type().is_symlink() && fs::metadata(&ext_child).is_ok_and(|m| m.is_dir()));
-        let size = if is_dir { 0 } else { meta.len() };
-        let modified_secs = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let modified_str = if modified_secs > 0 {
-            format_unix_timestamp(modified_secs + tz_offset)
-        } else {
-            String::new()
-        };
-
-        let extension = if is_dir {
-            String::new()
-        } else {
-            Path::new(&name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .unwrap_or_default()
-        };
-        let type_label = friendly_type_label(is_dir, &extension);
-
-        out.push(FileEntry {
-            name_lower: name.to_lowercase(),
-            name,
-            path: full_path,
-            is_dir,
-            size,
-            modified_secs,
-            modified_str,
-            type_label,
-            extension,
-            is_hidden,
-        });
+    let attrs = meta.file_attributes();
+    let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0 || name.starts_with('.');
+    if !show_hidden && is_hidden {
+        return None;
     }
 
-    Ok(out)
+    let is_dir = meta.is_dir()
+        || (meta.file_type().is_symlink() && fs::metadata(&ext_child).is_ok_and(|m| m.is_dir()));
+    let size = if is_dir { 0 } else { meta.len() };
+    let modified_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let modified_str = if modified_secs > 0 {
+        format_unix_timestamp(modified_secs + tz_offset)
+    } else {
+        String::new()
+    };
+
+    let extension = if is_dir {
+        String::new()
+    } else {
+        Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let type_label = friendly_type_label(is_dir, &extension);
+
+    Some(FileEntry {
+        name_lower: name.to_lowercase(),
+        name,
+        path: full_path,
+        is_dir,
+        size,
+        modified_secs,
+        modified_str,
+        type_label,
+        extension,
+        is_hidden,
+        found_in: None,
+    })
 }
 
 /// Returns `true` only for file extensions that carry unique per-file shell thumbnails/icons.
@@ -1407,8 +1412,24 @@ impl IDropSource_Impl for ExplorerDropSource_Impl {
     }
 }
 
+/// What the shell offers (`BHID_*`) for files that sit in different folders.
+pub fn shell_object_for_files<T: Interface>(paths: &[String], handler: &GUID) -> Option<T> {
+    let mut owned = OwnedPidlList(Vec::new());
+    for path in paths {
+        let wide = to_wide(&strip_extended_length_prefix(path));
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None) }.ok()?;
+        owned.0.push(pidl);
+    }
+    let pidls: Vec<*const ITEMIDLIST> = owned.0.iter().map(|&p| p as *const _).collect();
+    unsafe { SHCreateShellItemArrayFromIDLists(&pidls).ok()?.BindToHandler(None, handler).ok() }
+}
+
 /// The dragged files as the shell hands them out.
 fn files_data_object(paths: &[String]) -> Option<IDataObject> {
+    if !in_one_folder(paths) {
+        return shell_object_for_files(paths, &BHID_DataObject);
+    }
     unsafe {
         let first_w = to_wide(paths.first()?);
         let mut first_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
@@ -1555,6 +1576,17 @@ mod tests {
     fn a_source_that_only_allows_moving_is_moved_unless_ctrl_asks_for_a_copy() {
         assert_eq!(drag(to_other_drive, LEFT, DROPEFFECT_MOVE).0, DROPEFFECT_MOVE);
         assert_eq!(drag(to_other_drive, LEFT | MK_CONTROL, DROPEFFECT_MOVE).0, DROPEFFECT_NONE);
+    }
+
+    #[test]
+    fn dragging_files_from_different_folders_keeps_each_path() {
+        assert!(init_ole());
+        let paths = [r"C:\Windows\explorer.exe", r"C:\Windows\System32\cmd.exe"].map(String::from);
+        let dragged = dragged_files(&files_data_object(&paths).unwrap());
+        assert_eq!(
+            dragged.iter().map(|p| p.to_lowercase()).collect::<Vec<_>>(),
+            paths.iter().map(|p| p.to_lowercase()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

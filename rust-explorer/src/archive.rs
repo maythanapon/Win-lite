@@ -168,10 +168,13 @@ pub fn unique_archive_path(parent_dir: &Path, base_stem: &str, fmt: ArchiveForma
     first
 }
 
-pub fn relative_names_for_archive(paths: &[String]) -> Result<Vec<String>, String> {
+/// What to call each path inside the archive: relative to `parent_dir` if it is below it.
+pub fn relative_names_for_archive(paths: &[String], parent_dir: &str) -> Result<Vec<String>, String> {
+    let parent = format!("{}\\", parent_dir.trim_end_matches('\\')).to_lowercase();
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
-        let name = file_name_from_str(p);
+        let below = p.get(..parent.len()).is_some_and(|start| start.to_lowercase() == parent);
+        let name = if below { &p[parent.len()..] } else { file_name_from_str(p) };
         if !name.is_empty() && !out.iter().any(|existing: &String| existing == name) {
             out.push(name.to_string());
         }
@@ -253,7 +256,7 @@ pub mod win {
         single_is_dir: bool,
         fmt: ArchiveFormat,
     ) -> Result<String, String> {
-        let rel_names = relative_names_for_archive(paths)?;
+        let rel_names = relative_names_for_archive(paths, parent_dir)?;
         let parent = Path::new(parent_dir);
         let stem = default_archive_stem(paths, single_is_dir, parent);
         let out_path = unique_archive_path(parent, &stem, fmt);
@@ -411,10 +414,12 @@ mod tests {
             r"C:\dir\one.txt".into(),
             "/unix/two.txt".into(),
             r"C:\dir\one.txt".into(),
-        ])
+        ], r"C:\nowhere")
         .unwrap();
         assert_eq!(names, vec!["one.txt", "two.txt"]);
-        assert!(relative_names_for_archive(&[]).is_err());
+        assert!(relative_names_for_archive(&[], r"C:\x").is_err());
+        let found = [r"C:\x\a.txt".to_string(), r"C:\X\deep\a.txt".to_string()];
+        assert_eq!(relative_names_for_archive(&found, r"C:\x").unwrap(), ["a.txt", r"deep\a.txt"]);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crate::fs_win::{
     AsyncIconStore, DropPayload, OpDonePayload, WM_EXPLORER_DRAG_LEAVE, WM_EXPLORER_DRAG_OVER,
     WM_EXPLORER_DROP, WM_EXPLORER_ICON_READY, WM_EXPLORER_OP_DONE,
 };
+use crate::search::{spawn_search, SearchBatch, MAX_FOUND, WM_EXPLORER_SEARCH};
 use crate::shell_menu;
 use parking_lot::Mutex;
 use rust_explorer::archive::win::{compress_paths, extract_archive};
@@ -28,14 +29,14 @@ use rust_explorer::model::{
     move_quick_access, normalize_address_input, pin_quick_access, rename_quick_access,
     reorder_quick_access, save_folder_views, save_quick_access, save_session_to_path,
     session_file_path, split_rename_stem_ext, unpin_quick_access, DisplayRow, DriveInfo,
-    DualPaneState, FileEntry, FolderViews, GroupBy, IconPixels, Location, PaneState, SessionData, SortField,
+    DualPaneState, FileEntry, FolderSearch, FolderViews, GroupBy, IconPixels, Location, PaneState, SessionData, SortField,
     SortOrder, TabState, ViewMode,
 };
 use rust_explorer::nav::{
-    apply_folder_view, breadcrumb_parts, default_order_for_field, go_back, go_forward,
-    has_folder_view, is_wsl_root, marquee_select_details, marquee_select_grid, maybe_extended_path,
+    add_found, apply_folder_view, breadcrumb_parts, default_order_for_field, end_search, forget_found, go_back, go_forward,
+    has_folder_view, in_one_folder, is_wsl_root, marquee_select_details, marquee_select_grid, maybe_extended_path,
     navigate_history, parent_location, rebuild_filtered_indices, remember_folder_view, select_range, select_single,
-    selected_entries, set_local_utc_offset_secs,
+    selected_entries, set_entries, set_local_utc_offset_secs,
 };
 use rust_explorer::preview::win::{spawn_preview_load, WM_EXPLORER_PREVIEW_READY};
 use rust_explorer::preview::{PreviewData, PreviewKind};
@@ -216,6 +217,7 @@ const CMD_EXTRACT_HERE: usize = 2017;
 const CMD_COMPRESS_ZIP: usize = 2018;
 const CMD_COMPRESS_7Z: usize = 2019;
 const CMD_COMPRESS_TAR_GZ: usize = 2026;
+const CMD_OPEN_LOCATION: usize = 2027;
 const CMD_SORT_NAME: usize = 2020;
 const CMD_SORT_MODIFIED: usize = 2021;
 const CMD_SORT_TYPE: usize = 2022;
@@ -961,8 +963,7 @@ fn load_tab_contents(tab: &mut TabState, show_hidden: bool) {
         }
         Location::RecycleBin => match enumerate_recycle_bin_entries() {
             Ok(entries) => {
-                tab.entries = entries.into();
-                rebuild_filtered_indices(tab);
+                set_entries(tab, entries);
             }
             Err(err) => {
                 tab.entries = Arc::default();
@@ -973,8 +974,7 @@ fn load_tab_contents(tab: &mut TabState, show_hidden: bool) {
         },
         Location::Dir(path) => match read_dir_entries(path, show_hidden) {
             Ok(entries) => {
-                tab.entries = entries.into();
-                rebuild_filtered_indices(tab);
+                set_entries(tab, entries);
             }
             Err(err) => {
                 tab.entries = Arc::default();
@@ -983,6 +983,37 @@ fn load_tab_contents(tab: &mut TabState, show_hidden: bool) {
                 tab.error_banner = Some(err);
             }
         },
+    }
+}
+
+/// Makes the search below the open folder fit the search box. `again` starts it over even if the
+/// text is the same. Returns whether it started one.
+fn sync_search(hwnd: HWND, tab: &mut TabState, show_hidden: bool, again: bool) -> bool {
+    let text = tab.filter_text.trim().to_lowercase();
+    let dir = match &tab.location {
+        Location::Dir(dir) if !text.is_empty() && !is_wsl_root(dir) => dir.clone(),
+        _ => {
+            end_search(tab);
+            return false;
+        }
+    };
+    if !again && tab.search.as_ref().is_some_and(|s| s.text == text) {
+        return false;
+    }
+    tab.search = Some(FolderSearch {
+        run: spawn_search(hwnd, dir, text.clone(), show_hidden),
+        text,
+        found: HashSet::new(),
+        done: false,
+        limited: false,
+    });
+    true
+}
+
+fn sync_active_search(state: &mut ExplorerState) {
+    let (hwnd, show_hidden) = (state.hwnd(), state.show_hidden);
+    if sync_search(hwnd, state.tab_mut(), show_hidden, false) {
+        state.status_note = None;
     }
 }
 
@@ -1164,6 +1195,8 @@ fn refresh_active_tab(state: &mut ExplorerState) {
         spawn_downloads_load(state.hwnd());
     }
     load_tab_contents(state.tab_mut(), show_hidden);
+    let hwnd = state.hwnd();
+    sync_search(hwnd, state.tab_mut(), show_hidden, true);
     state.status_note = None;
 }
 
@@ -1212,32 +1245,24 @@ fn refresh_all_dir_tabs_outside_lock() {
     if let Some(d) = drives {
         state.drives = d;
     }
+    let (hwnd, show_hidden) = (state.hwnd(), state.show_hidden);
     for (pi, ti, loc, res) in results {
         if let Some(tab) = state.panes.panes.get_mut(pi).and_then(|p| p.tabs.get_mut(ti)) {
             if tab.location == loc {
-                let prev_selected: HashSet<String> = selected_entries(tab)
-                    .into_iter()
-                    .map(|e| e.path.to_ascii_lowercase())
-                    .collect();
                 tab.error_banner = None;
                 match res {
                     Ok(entries) => {
-                        tab.entries = entries.into();
-                        tab.focused_idx = None;
-                        tab.anchor_idx = None;
-                        rebuild_filtered_indices(tab);
-                        if !prev_selected.is_empty() {
-                            tab.selected.clear();
-                            for (row, &ei) in tab.filtered_indices.iter().enumerate() {
-                                if prev_selected.contains(&tab.entries[ei].path.to_ascii_lowercase())
-                                {
-                                    tab.selected.insert(row);
-                                    if tab.focused_idx.is_none() {
-                                        tab.focused_idx = Some(row);
-                                        tab.anchor_idx = Some(row);
-                                    }
-                                }
-                            }
+                        // Found files that were just deleted, renamed or moved.
+                        let gone: Vec<String> = selected_entries(tab)
+                            .into_iter()
+                            .filter(|e| e.found_in.is_some())
+                            .filter(|e| !Path::new(&maybe_extended_path(&e.path)).exists())
+                            .map(|e| e.path.clone())
+                            .collect();
+                        forget_found(tab, &gone);
+                        set_entries(tab, entries);
+                        if tab.search.is_some() {
+                            sync_search(hwnd, tab, show_hidden, true);
                         }
                     }
                     Err(err) => {
@@ -1503,6 +1528,27 @@ fn start_inline_rename(state: &mut ExplorerState, lock_extension: bool) {
         state.edit_cursor = state.edit_buf.chars().count();
         state.edit_select_all = true;
     }
+}
+
+/// A file's name, followed by its folder if it is a search result.
+fn draw_name_and_folder(
+    r: &mut D2dRenderer,
+    entry: &FileEntry,
+    rc: RectF,
+    font_sz: f32,
+    text: Rgba,
+    muted: Rgba,
+    scale: f32,
+) {
+    let mut name_rc = rc;
+    if let Some(folder) = &entry.found_in {
+        let name_w = r.measure_text_width(&entry.name, font_sz, FontKind::Regular) + pxf(4.0, scale);
+        name_rc.w = name_w.min(rc.w * 0.6);
+        let left = name_rc.w + pxf(10.0, scale);
+        let folder_rc = RectF::new(rc.x + left, rc.y, (rc.w - left).max(0.0), rc.h);
+        r.draw_text(folder, folder_rc, font_sz * 0.94, FontKind::Regular, Align::Left, muted, true);
+    }
+    r.draw_text(&entry.name, name_rc, font_sz, FontKind::Regular, Align::Left, text, true);
 }
 
 fn draw_inline_rename_box(
@@ -1982,6 +2028,23 @@ fn update_marquee_selection(state: &mut ExplorerState, pane: usize) {
     tab.selected = next;
 }
 
+/// The first selected file, if it came from a subfolder search.
+fn selected_found_file(state: &ExplorerState) -> Option<String> {
+    let first = selected_entries(state.tab()).into_iter().next()?;
+    first.found_in.as_ref().map(|_| first.path.clone())
+}
+
+fn open_file_location(state: &mut ExplorerState, path: &str) {
+    if let Some(folder) = parent_location(&Location::Dir(path.to_string())) {
+        navigate_active_tab(state, folder);
+        if select_matching_path(state.tab_mut(), path) {
+            if let Some(row) = state.tab().focused_idx {
+                ensure_row_visible(state, row);
+            }
+        }
+    }
+}
+
 fn collect_selected_paths(state: &ExplorerState) -> Vec<String> {
     selected_entries(state.tab())
         .into_iter()
@@ -2354,35 +2417,10 @@ unsafe extern "system" fn wnd_proc(
                                     state.panes.panes.get_mut(pi).and_then(|p| p.tabs.get_mut(ti))
                                 {
                                     if tab.location == Location::Dir(dir) {
-                                        let prev_sel: HashSet<String> = selected_entries(tab)
-                                            .into_iter()
-                                            .map(|e| e.path.to_ascii_lowercase())
-                                            .collect();
                                         tab.error_banner = None;
                                         match res {
                                             Ok(entries) => {
-                                                tab.entries = entries.into();
-                                                tab.focused_idx = None;
-                                                tab.anchor_idx = None;
-                                                rebuild_filtered_indices(tab);
-                                                if !prev_sel.is_empty() {
-                                                    tab.selected.clear();
-                                                    for (row, &ei) in
-                                                        tab.filtered_indices.iter().enumerate()
-                                                    {
-                                                        if prev_sel.contains(
-                                                            &tab.entries[ei]
-                                                                .path
-                                                                .to_ascii_lowercase(),
-                                                        ) {
-                                                            tab.selected.insert(row);
-                                                            if tab.focused_idx.is_none() {
-                                                                tab.focused_idx = Some(row);
-                                                                tab.anchor_idx = Some(row);
-                                                            }
-                                                        }
-                                                    }
-                                                }
+                                                set_entries(tab, entries);
                                             }
                                             Err(err) => {
                                                 tab.entries = Arc::default();
@@ -2416,6 +2454,28 @@ unsafe extern "system" fn wnd_proc(
                     }
                 };
                 if changed {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_EXPLORER_SEARCH => {
+            let ptr = lparam.0 as *mut SearchBatch;
+            if !ptr.is_null() {
+                let batch = *Box::from_raw(ptr);
+                let mut guard = STATE.lock();
+                let tab = guard.as_mut().and_then(|state| {
+                    let mut tabs = state.panes.panes.iter_mut().flat_map(|p| p.tabs.iter_mut());
+                    tabs.find(|t| {
+                        let run = t.search.as_ref().map(|s| Arc::as_ptr(&s.run));
+                        run == Some(batch.run.as_ptr())
+                    })
+                });
+                if let Some(tab) = tab {
+                    add_found(tab, batch.found, batch.done);
+                    if let Some(search) = tab.search.as_mut() {
+                        search.limited = batch.limited;
+                    }
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -2550,6 +2610,7 @@ unsafe extern "system" fn wnd_proc(
                                     tab.filter_text = new_filter;
                                     tab.scroll_y = 0;
                                     rebuild_filtered_indices(tab);
+                                    sync_active_search(state);
                                     repaint = true;
                                 }
                             }
@@ -2591,6 +2652,7 @@ unsafe extern "system" fn wnd_proc(
                             tab.filter_text = f;
                             tab.scroll_y = 0;
                             rebuild_filtered_indices(tab);
+                            sync_active_search(state);
                         }
                     }
                 }
@@ -2715,6 +2777,7 @@ unsafe extern "system" fn wnd_proc(
                             }
                             _ => {}
                         }
+                        sync_active_search(state);
                     } else if state.preview.open {
                         match vk {
                             x if x == VK_ESCAPE.0 || x == VK_SPACE.0 => {
@@ -3080,6 +3143,7 @@ unsafe extern "system" fn wnd_proc(
                                 tab.filter_text = f;
                                 tab.scroll_y = 0;
                                 rebuild_filtered_indices(tab);
+                                sync_active_search(state);
                             }
                         }
                     }
@@ -4448,6 +4512,7 @@ unsafe extern "system" fn wnd_proc(
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 } else {
+                    let is_found = STATE.lock().as_ref().is_some_and(|s| selected_found_file(s).is_some());
                     show_context_menu(
                         hwnd,
                         has_selection,
@@ -4457,6 +4522,7 @@ unsafe extern "system" fn wnd_proc(
                         pin_label,
                         archive_label.as_deref(),
                         can_change_ext,
+                        is_found,
                     );
                 }
             }
@@ -4506,6 +4572,12 @@ unsafe extern "system" fn wnd_proc(
                                 .map(|e| e.path.clone());
                             if let Some(p) = first_dir {
                                 open_new_tab(state, Location::Dir(p), None);
+                                need_watcher_sync = true;
+                            }
+                        }
+                        CMD_OPEN_LOCATION => {
+                            if let Some(path) = selected_found_file(state) {
+                                open_file_location(state, &path);
                                 need_watcher_sync = true;
                             }
                         }
@@ -4572,6 +4644,12 @@ unsafe extern "system" fn wnd_proc(
                                         paths.len(),
                                         fmt.label()
                                     ));
+                                    // Files found in one subfolder are packed there.
+                                    let below = parent_location(&Location::Dir(paths[0].clone()));
+                                    let dir = match below {
+                                        Some(Location::Dir(below)) if in_one_folder(&paths) => below,
+                                        _ => dir,
+                                    };
                                     deferred_compress = Some((dir, paths, single_is_dir, fmt));
                                 }
                             }
@@ -5425,12 +5503,16 @@ unsafe fn show_context_menu(
     pin_label: Option<&str>,
     archive_label: Option<&str>,
     can_change_ext: bool,
+    is_found: bool,
 ) {
     let mut items = Vec::with_capacity(16);
     if has_selection {
         items.push(MenuItem::action(CMD_OPEN, "Open").with_glyph("\u{E8E5}").with_shortcut("Enter"));
         items.push(MenuItem::action(CMD_QUICKLOOK, "Quick Look").with_glyph("\u{E890}").with_shortcut("Space"));
         items.push(MenuItem::action(CMD_OPEN_NEW_TAB, "Open in new tab").with_glyph("\u{E8A7}"));
+        if is_found {
+            items.push(MenuItem::action(CMD_OPEN_LOCATION, "Open file location").with_glyph("\u{E838}"));
+        }
         if let Some(extract_lbl) = archive_label {
             items.push(MenuItem::separator());
             items.push(MenuItem::action(CMD_EXTRACT, extract_lbl).with_glyph("\u{E898}"));
@@ -5506,6 +5588,8 @@ struct PaneSnap {
     selected: HashSet<usize>,
     scroll_y: i32,
     error_banner: Option<String>,
+    /// Whether a subfolder search is done, and whether it found too many.
+    search: Option<(bool, bool)>,
 }
 
 impl PaneSnap {
@@ -5522,6 +5606,7 @@ impl PaneSnap {
             selected: HashSet::new(),
             scroll_y: 0,
             error_banner: None,
+            search: None,
         }
     }
 }
@@ -6150,7 +6235,7 @@ fn paint_pane(
                                 scale,
                             );
                         } else {
-                            r.draw_text(&entry.name, name_rc, name_font, FontKind::Regular, Align::Left, col_text, true);
+                            draw_name_and_folder(r, entry, name_rc, name_font, col_text, col_muted, scale);
                         }
 
                         r.draw_text(
@@ -6441,7 +6526,7 @@ fn paint_pane(
                                 );
                             }
                             r.draw_text(
-                                &entry.type_label,
+                                entry.found_in.as_ref().unwrap_or(&entry.type_label),
                                 RectF::new(text_left, bot_y, left_w, bot_h),
                                 pxf(11.0 * snap.zoom_scale.min(1.2), scale),
                                 FontKind::Regular,
@@ -6516,15 +6601,7 @@ fn paint_pane(
                                     scale,
                                 );
                             } else {
-                                r.draw_text(
-                                    &entry.name,
-                                    name_rc,
-                                    name_font,
-                                    FontKind::Regular,
-                                    Align::Left,
-                                    col_text,
-                                    true,
-                                );
+                                draw_name_and_folder(r, entry, name_rc, name_font, col_text, col_muted, scale);
                             }
                         }
 
@@ -6772,7 +6849,9 @@ fn paint_pane(
                             } else {
                                 r.draw_text(&entry.name, name_rc, lbl_font, FontKind::Medium, Align::Left, col_text, true);
                             }
-                            let sub = if entry.is_dir {
+                            let sub = if let Some(folder) = &entry.found_in {
+                                folder.clone()
+                            } else if entry.is_dir {
                                 entry.type_label.clone()
                             } else {
                                 format!("{} · {}", entry.type_label, format_size(entry.size))
@@ -7486,6 +7565,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                 selected: t.selected.clone(),
                 scroll_y: t.scroll_y,
                 error_banner: t.error_banner.clone(),
+                search: t.search.as_ref().map(|s| (s.done, s.limited)),
             }
         };
 
@@ -8913,15 +8993,25 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             note.clone()
         } else if active_snap.loc == Location::ThisPc {
             format!("{} drives", snap.drives.len())
-        } else if sel_count > 0 {
-            format!(
-                "{} items   |   {} selected ({})",
-                active_snap.filtered_indices.len(),
-                sel_count,
-                format_size(sel_bytes)
-            )
         } else {
-            format!("{} items", active_snap.filtered_indices.len())
+            let mut parts = vec![format!("{} items", active_snap.filtered_indices.len())];
+            match active_snap.search {
+                Some((false, _)) => parts.push("Searching subfolders...".to_string()),
+                Some((true, true)) => parts.push(format!(
+                    "Stopped at {MAX_FOUND} results from subfolders, type more to narrow them"
+                )),
+                _ => {}
+            }
+            if sel_count > 0 {
+                parts.push(format!("{} selected ({})", sel_count, format_size(sel_bytes)));
+            }
+            if let (1, Some(&row)) = (sel_count, active_snap.selected.iter().next()) {
+                let entry = active_snap.filtered_indices.get(row).map(|&ei| &active_snap.entries[ei]);
+                if let Some(folder) = entry.and_then(|e| e.found_in.as_ref()) {
+                    parts.push(format!("In {folder}"));
+                }
+            }
+            parts.join("   |   ")
         };
 
         let mem_txt = format!("RAM: {ws_mb:.1} MB WS / {priv_mb:.1} MB Priv");

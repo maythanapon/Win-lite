@@ -124,6 +124,21 @@ pub struct FileEntry {
     pub type_label: String,
     pub extension: String,
     pub is_hidden: bool,
+    /// For a search result: the folder it is in, relative to the open one.
+    pub found_in: Option<String>,
+}
+
+/// The search below the open folder that belongs to the text in the search box.
+#[derive(Debug, Clone)]
+pub struct FolderSearch {
+    pub text: String,
+    /// The search stops when this is dropped.
+    pub run: Arc<()>,
+    /// Paths this search has found so far.
+    pub found: HashSet<String>,
+    pub done: bool,
+    /// It stopped early because it found too many.
+    pub limited: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +276,7 @@ pub struct TabState {
     pub focused_idx: Option<usize>,
     pub scroll_y: i32,
     pub filter_text: String,
+    pub search: Option<FolderSearch>,
     pub sort_field: SortField,
     pub sort_order: SortOrder,
     pub group_by: GroupBy,
@@ -284,6 +300,7 @@ impl TabState {
             focused_idx: None,
             scroll_y: 0,
             filter_text: String::new(),
+            search: None,
             sort_field,
             sort_order,
             group_by,

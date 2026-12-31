@@ -1,7 +1,7 @@
 //! Real Windows Shell context menu (`IShellFolder::GetUIObjectOf` -> `IContextMenu`).
 
-use crate::fs_win::to_wide;
-use rust_explorer::nav::strip_extended_length_prefix;
+use crate::fs_win::{shell_object_for_files, to_wide};
+use rust_explorer::nav::{in_one_folder, strip_extended_length_prefix};
 use std::cell::RefCell;
 use std::mem::size_of;
 use windows::core::{Interface, PCSTR, PCWSTR};
@@ -10,7 +10,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, SHBindToParent, SHGetDesktopFolder,
+    BHID_SFUIObject, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, SHBindToParent, SHGetDesktopFolder,
     SHParseDisplayName, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN,
     CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
     SEE_MASK_UNICODE,
@@ -116,6 +116,10 @@ unsafe fn build_items_context_menu(
     hwnd: HWND,
     selected_paths: &[String],
 ) -> Option<(IContextMenu, OwnedPidlList)> {
+    if !in_one_folder(selected_paths) {
+        let menu = shell_object_for_files(selected_paths, &BHID_SFUIObject)?;
+        return Some((menu, OwnedPidlList(Vec::new())));
+    }
     let first_clean = strip_extended_length_prefix(&selected_paths[0]);
     let first_w = to_wide(&first_clean);
     let mut first_pidl: *mut ITEMIDLIST = std::ptr::null_mut();

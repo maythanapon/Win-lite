@@ -42,7 +42,7 @@ Settings are JSON files in `%LOCALAPPDATA%\MyExplorer`, separate from Win-lite's
 
 - `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab`: new tab / close tab / switch tab
 - `Ctrl+L` or `Alt+D`: edit the path
-- `Ctrl+F`: filter the current folder
+- `Ctrl+F`, or just start typing: find files by name in the current folder and its subfolders
 - `Alt+Left` / `Alt+Right` / `Alt+Up`: back / forward / up
 - `Ctrl+Shift+N` / `F2` / `F5`: new folder / rename / refresh
 - `Del` / `Shift+Del`: move to Recycle Bin / delete permanently
