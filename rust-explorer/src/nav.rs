@@ -1,5 +1,6 @@
 use crate::model::{
-    civil_from_days, DisplayRow, FileEntry, GroupBy, Location, SortField, SortOrder, TabState,
+    civil_from_days, DisplayRow, FileEntry, FolderView, FolderViews, GroupBy, Location, SortField,
+    SortOrder, TabState, ViewMode,
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -46,6 +47,47 @@ pub fn is_downloads_location(loc: &Location) -> bool {
         }
     }
     norm.to_ascii_lowercase().ends_with("\\downloads")
+}
+
+fn folder_view_key(loc: &Location) -> String {
+    loc.address_text()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Shows the tab the way its folder was last set up, or the default way.
+pub fn apply_folder_view(tab: &mut TabState, views: &FolderViews) {
+    let view = views.get(&folder_view_key(&tab.location)).copied().unwrap_or_else(|| {
+        let (sort_field, sort_order, group_by) = default_view_for_location(&tab.location);
+        FolderView {
+            view_mode: ViewMode::Details,
+            sort_field,
+            sort_order,
+            group_by,
+        }
+    });
+    tab.view_mode = view.view_mode;
+    tab.sort_field = view.sort_field;
+    tab.sort_order = view.sort_order;
+    tab.group_by = view.group_by;
+    tab.collapsed_groups.clear();
+}
+
+pub fn has_folder_view(loc: &Location, views: &FolderViews) -> bool {
+    views.contains_key(&folder_view_key(loc))
+}
+
+pub fn remember_folder_view(tab: &TabState, views: &mut FolderViews) {
+    views.insert(
+        folder_view_key(&tab.location),
+        FolderView {
+            view_mode: tab.view_mode,
+            sort_field: tab.sort_field,
+            sort_order: tab.sort_order,
+            group_by: tab.group_by,
+        },
+    );
 }
 
 pub fn default_view_for_location(loc: &Location) -> (SortField, SortOrder, GroupBy) {
@@ -783,6 +825,36 @@ mod tests {
     }
 
     #[test]
+    fn each_folder_keeps_its_own_view_after_a_restart() {
+        let photos = Location::Dir("C:\\Photos".to_string());
+        let code = Location::Dir("C:\\Code".to_string());
+        let mut views = FolderViews::new();
+
+        let mut tab = TabState::new(photos.clone());
+        tab.view_mode = ViewMode::LargeIcons;
+        tab.sort_field = SortField::Modified;
+        tab.sort_order = SortOrder::Desc;
+        remember_folder_view(&tab, &mut views);
+
+        let saved = crate::model::folder_views_to_json(&views);
+        let views = crate::model::folder_views_from_json(&saved).unwrap();
+
+        // Another folder is not affected.
+        let mut tab = TabState::new(code);
+        apply_folder_view(&mut tab, &views);
+        assert_eq!(tab.view_mode, ViewMode::Details);
+
+        // The same folder is, however its path is written.
+        for path in ["C:\\Photos", "c:\\photos\\", "C:/Photos"] {
+            let mut tab = TabState::new(Location::Dir(path.to_string()));
+            apply_folder_view(&mut tab, &views);
+            assert_eq!(tab.view_mode, ViewMode::LargeIcons, "{path}");
+            assert_eq!((tab.sort_field, tab.sort_order), (SortField::Modified, SortOrder::Desc));
+        }
+        assert!(has_folder_view(&photos, &views));
+    }
+
+    #[test]
     fn formats_sizes_and_dates() {
         assert_eq!(format_size(0), "0 KB");
         assert_eq!(format_size(12), "1 KB");
@@ -1083,17 +1155,18 @@ mod tests {
         assert_eq!(parsed.panes[0].tabs[0].group_by, Some(GroupBy::Type));
         assert!(SessionData::from_json("{broken").is_none());
 
-        // Legacy session JSON without group_by and with null restore_on_launch falls back cleanly
+        // Older versions wrote restore_on_launch: true without being asked. That is not a choice
+        // to restore tabs, so the app starts at This PC.
         let legacy = r#"{
           "version": 1,
-          "restore_on_launch": null,
+          "restore_on_launch": true,
           "panes": [
             {"active_tab": 0, "tabs": [{"location": "C:\\Users\\alice\\Downloads", "view_mode": "details", "sort_field": "modified", "sort_order": "desc"}]},
             {"active_tab": 0, "tabs": []}
           ]
         }"#;
         let legacy_parsed = SessionData::from_json(legacy).expect("legacy json");
-        assert!(legacy_parsed.restore_on_launch);
+        assert!(!legacy_parsed.restore_tabs);
         assert_eq!(legacy_parsed.panes[0].tabs[0].group_by, None);
     }
 

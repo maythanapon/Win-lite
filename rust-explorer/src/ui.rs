@@ -22,17 +22,17 @@ use rust_explorer::gesture::{
 };
 use rust_explorer::model::{
     finalize_rename_name, folder_display_name, format_drive_gb, format_size,
-    is_quick_access_pinned, load_locked_views, load_quick_access, load_session_from_path,
+    is_quick_access_pinned, load_folder_views, load_quick_access, load_session_from_path,
     move_quick_access, normalize_address_input, pin_quick_access, rename_quick_access,
-    reorder_quick_access, save_locked_views, save_quick_access, save_session_to_path,
+    reorder_quick_access, save_folder_views, save_quick_access, save_session_to_path,
     session_file_path, split_rename_stem_ext, unpin_quick_access, DisplayRow, DriveInfo,
-    DualPaneState, FileEntry, GroupBy, IconPixels, Location, PaneState, SessionData, SortField,
+    DualPaneState, FileEntry, FolderViews, GroupBy, IconPixels, Location, PaneState, SessionData, SortField,
     SortOrder, TabState, ViewMode,
 };
 use rust_explorer::nav::{
-    breadcrumb_parts, default_order_for_field, default_view_for_location, go_back, go_forward,
-    is_wsl_root, marquee_select_details, marquee_select_grid, maybe_extended_path,
-    navigate_history, parent_location, rebuild_filtered_indices, select_range, select_single,
+    apply_folder_view, breadcrumb_parts, default_order_for_field, go_back, go_forward,
+    has_folder_view, is_wsl_root, marquee_select_details, marquee_select_grid, maybe_extended_path,
+    navigate_history, parent_location, rebuild_filtered_indices, remember_folder_view, select_range, select_single,
     selected_entries, set_local_utc_offset_secs,
 };
 use rust_explorer::preview::win::{spawn_preview_load, WM_EXPLORER_PREVIEW_READY};
@@ -54,7 +54,7 @@ use rust_explorer::window_state::{
     MIN_ZOOM,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::mem::{size_of, transmute, zeroed};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -255,7 +255,6 @@ const CMD_RECYCLE_OPEN_NEW_TAB: usize = 2068;
 const CMD_RECYCLE_RESTORE: usize = 2069;
 const CMD_RECYCLE_RESTORE_ALL: usize = 2070;
 const CMD_RECYCLE_DELETE_PERM: usize = 2071;
-const CMD_VIEW_LOCK_FOLDER: usize = 2072;
 const CMD_CHANGE_EXTENSION: usize = 2073;
 const PANE_HDR_H: f32 = 28.0;
 
@@ -395,9 +394,7 @@ struct ExplorerState {
     /// As listed by Windows; `unpinned_frequent` picks the ones to show.
     frequent_dirs: Vec<(String, String)>,
     wsl_distros: Vec<String>,
-    folder_views: HashMap<String, (SortField, SortOrder, GroupBy)>,
-    locked_folder_views: HashMap<String, ViewMode>,
-    default_view_mode: ViewMode,
+    folder_views: FolderViews,
     show_hidden: bool,
     restore_session: bool,
     ephemeral_session: bool,
@@ -660,23 +657,21 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
 
         let restore_session = saved_session
             .as_ref()
-            .map(|s| s.restore_on_launch)
-            .unwrap_or(true);
-        let mut show_hidden = false;
+            .map(|s| s.restore_tabs)
+            .unwrap_or(false);
+        let show_hidden = !ephemeral_session && saved_session.as_ref().is_some_and(|s| s.show_hidden);
         let mut panes = match (ephemeral_session, saved_session) {
-            (false, Some(sess)) if sess.restore_on_launch => {
-                show_hidden = sess.show_hidden;
+            (false, Some(sess)) if sess.restore_tabs => {
                 build_panes_from_session(&sess, show_hidden)
             }
             _ => build_default_panes(&initial_dir, &select_file, show_hidden),
         };
 
-        let locked_folder_views = load_locked_views().unwrap_or_default();
+        let folder_views = load_folder_views().unwrap_or_default();
         for p in &mut panes.panes {
             for t in &mut p.tabs {
-                let key = folder_sort_key(&t.location);
-                if let Some(&vm) = locked_folder_views.get(&key) {
-                    t.view_mode = vm;
+                if has_folder_view(&t.location, &folder_views) {
+                    apply_folder_view(t, &folder_views);
                 }
                 load_tab_contents(t, show_hidden);
             }
@@ -696,9 +691,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
                 quick_dirs: load_quick_access().unwrap_or_else(quick_access_dirs),
                 frequent_dirs: Vec::new(),
                 wsl_distros: enumerate_wsl_distros(),
-                folder_views: HashMap::new(),
-                locked_folder_views,
-                default_view_mode: ViewMode::Details,
+                folder_views,
                 show_hidden,
                 restore_session,
                 ephemeral_session,
@@ -1065,29 +1058,9 @@ fn save_current_session() {
     let _ = save_session_to_path(&path, &session);
 }
 
-fn folder_sort_key(loc: &Location) -> String {
-    loc.address_text()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
-}
-
-fn apply_folder_view(
-    tab: &mut TabState,
-    folder_views: &HashMap<String, (SortField, SortOrder, GroupBy)>,
-    locked_views: &HashMap<String, ViewMode>,
-    default_view_mode: ViewMode,
-) {
-    let key = folder_sort_key(&tab.location);
-    let (field, order, group_by) = folder_views
-        .get(&key)
-        .copied()
-        .unwrap_or_else(|| default_view_for_location(&tab.location));
-    tab.sort_field = field;
-    tab.sort_order = order;
-    tab.group_by = group_by;
-    tab.view_mode = locked_views.get(&key).copied().unwrap_or(default_view_mode);
-    tab.collapsed_groups.clear();
+fn remember_active_view(state: &mut ExplorerState) {
+    remember_folder_view(state.panes.active().tab(), &mut state.folder_views);
+    save_folder_views(&state.folder_views);
 }
 
 fn schedule_mem_trim(hwnd: HWND) {
@@ -1118,11 +1091,9 @@ fn navigate_active_tab(state: &mut ExplorerState, loc: Location) {
     }
     let pane_idx = state.active_pane_idx();
     let folder_views = &state.folder_views;
-    let locked_views = &state.locked_folder_views;
-    let default_vm = state.default_view_mode;
     let tab = state.panes.panes[pane_idx].tab_mut();
     navigate_history(tab, loc);
-    apply_folder_view(tab, folder_views, locked_views, default_vm);
+    apply_folder_view(tab, folder_views);
     load_tab_contents(tab, show_hidden);
     state.focus = TextFocus::None;
     state.status_note = None;
@@ -1133,11 +1104,9 @@ fn nav_back_active(state: &mut ExplorerState) -> bool {
     let pane_idx = state.active_pane_idx();
     let moved = {
         let folder_views = &state.folder_views;
-        let locked_views = &state.locked_folder_views;
-        let default_vm = state.default_view_mode;
         let tab = state.panes.panes[pane_idx].tab_mut();
         if go_back(tab) {
-            apply_folder_view(tab, folder_views, locked_views, default_vm);
+            apply_folder_view(tab, folder_views);
             true
         } else {
             false
@@ -1155,11 +1124,9 @@ fn nav_forward_active(state: &mut ExplorerState) -> bool {
     let pane_idx = state.active_pane_idx();
     let moved = {
         let folder_views = &state.folder_views;
-        let locked_views = &state.locked_folder_views;
-        let default_vm = state.default_view_mode;
         let tab = state.panes.panes[pane_idx].tab_mut();
         if go_forward(tab) {
-            apply_folder_view(tab, folder_views, locked_views, default_vm);
+            apply_folder_view(tab, folder_views);
             true
         } else {
             false
@@ -1405,12 +1372,7 @@ fn open_new_tab(state: &mut ExplorerState, loc: Location, select_path: Option<&s
         state.wsl_distros = enumerate_wsl_distros();
     }
     let mut tab = TabState::new(loc);
-    apply_folder_view(
-        &mut tab,
-        &state.folder_views,
-        &state.locked_folder_views,
-        state.default_view_mode,
-    );
+    apply_folder_view(&mut tab, &state.folder_views);
     load_tab_contents(&mut tab, show_hidden);
     if let Some(sel) = select_path {
         select_matching_path(&mut tab, sel);
@@ -2805,7 +2767,6 @@ unsafe extern "system" fn wnd_proc(
                                 need_watcher_sync = true;
                             }
                             x if is_ctrl && is_shift && x == b'V' as u16 => {
-                                let key = folder_sort_key(&state.tab().location);
                                 let new_mode = {
                                     let tab = state.tab_mut();
                                     tab.view_mode = tab.view_mode.toggled();
@@ -2813,12 +2774,7 @@ unsafe extern "system" fn wnd_proc(
                                     rebuild_filtered_indices(tab);
                                     tab.view_mode
                                 };
-                                if state.locked_folder_views.contains_key(&key) {
-                                    state.locked_folder_views.insert(key, new_mode);
-                                    save_locked_views(&state.locked_folder_views);
-                                } else {
-                                    state.default_view_mode = new_mode;
-                                }
+                                remember_active_view(state);
                                 state.status_note = Some(format!(
                                     "View: {}",
                                     view_mode_display_name(new_mode)
@@ -3366,7 +3322,7 @@ unsafe extern "system" fn wnd_proc(
             let deferred_preview: Option<(u64, FileEntry)> = None;
             let open_term_dir: Option<String> = None;
             let mut open_sort_menu: Option<(RECT, SortField, SortOrder, GroupBy)> = None;
-            let mut open_view_menu: Option<(RECT, ViewMode, bool, bool, bool, bool)> = None;
+            let mut open_view_menu: Option<(RECT, ViewMode, bool, bool, bool)> = None;
             let mut open_more_menu: Option<(RECT, bool, bool, bool, bool)> = None;
             let mut open_compress_menu: Option<RECT> = None;
             let mut do_empty_recycle_bin = false;
@@ -3554,16 +3510,12 @@ unsafe extern "system" fn wnd_proc(
                             }
                             HitAction::CmdViewMenu => {
                                 if let Some(idx) = hit_idx {
-                                    let locked = state
-                                        .locked_folder_views
-                                        .contains_key(&folder_sort_key(&state.tab().location));
                                     open_view_menu = Some((
                                         state.hitboxes[idx].rect,
                                         state.tab().view_mode,
                                         state.preview.open,
                                         state.panes.enabled,
                                         state.show_hidden,
-                                        locked,
                                     ));
                                 }
                             }
@@ -3634,8 +3586,7 @@ unsafe extern "system" fn wnd_proc(
                             }
                             HitAction::ColumnSort(pane, field) => {
                                 state.panes.set_active_pane(pane);
-                                let key = folder_sort_key(&state.tab().location);
-                                let view = {
+                                {
                                     let tab = state.tab_mut();
                                     if tab.sort_field == field {
                                         tab.sort_order = tab.sort_order.flipped();
@@ -3644,9 +3595,8 @@ unsafe extern "system" fn wnd_proc(
                                         tab.sort_order = default_order_for_field(field);
                                     }
                                     rebuild_filtered_indices(tab);
-                                    (tab.sort_field, tab.sort_order, tab.group_by)
-                                };
-                                state.folder_views.insert(key, view);
+                                }
+                                remember_active_view(state);
                             }
                             HitAction::GroupToggle(pane, key) => {
                                 state.panes.set_active_pane(pane);
@@ -3856,10 +3806,10 @@ unsafe extern "system" fn wnd_proc(
                 let _ = ClientToScreen(hwnd, &mut pt);
                 show_sort_menu(hwnd, pt, sf, so, gb);
             }
-            if let Some((rc, vm, prev_open, dual_on, hidden_on, locked)) = open_view_menu {
+            if let Some((rc, vm, prev_open, dual_on, hidden_on)) = open_view_menu {
                 let mut pt = POINT { x: rc.left, y: rc.bottom };
                 let _ = ClientToScreen(hwnd, &mut pt);
-                show_view_menu(hwnd, pt, vm, prev_open, dual_on, hidden_on, locked);
+                show_view_menu(hwnd, pt, vm, prev_open, dual_on, hidden_on);
             }
             if let Some((rc, prev_open, dual_on, hidden_on, sess_on)) = open_more_menu {
                 let mut pt = POINT { x: rc.right, y: rc.bottom };
@@ -4582,21 +4532,18 @@ unsafe extern "system" fn wnd_proc(
                                 CMD_SORT_TYPE => SortField::Type,
                                 _ => SortField::Size,
                             };
-                            let key = folder_sort_key(&state.tab().location);
-                            let view = {
+                            {
                                 let tab = state.tab_mut();
                                 if tab.sort_field != new_field {
                                     tab.sort_field = new_field;
                                     tab.sort_order = default_order_for_field(new_field);
                                 }
                                 rebuild_filtered_indices(tab);
-                                (tab.sort_field, tab.sort_order, tab.group_by)
-                            };
-                            state.folder_views.insert(key, view);
+                            }
+                            remember_active_view(state);
                         }
                         CMD_SORT_ASC | CMD_SORT_DESC => {
-                            let key = folder_sort_key(&state.tab().location);
-                            let view = {
+                            {
                                 let tab = state.tab_mut();
                                 tab.sort_order = if cmd == CMD_SORT_ASC {
                                     SortOrder::Asc
@@ -4604,9 +4551,8 @@ unsafe extern "system" fn wnd_proc(
                                     SortOrder::Desc
                                 };
                                 rebuild_filtered_indices(tab);
-                                (tab.sort_field, tab.sort_order, tab.group_by)
-                            };
-                            state.folder_views.insert(key, view);
+                            }
+                            remember_active_view(state);
                         }
                         CMD_GROUP_NONE | CMD_GROUP_NAME | CMD_GROUP_MODIFIED | CMD_GROUP_TYPE
                         | CMD_GROUP_SIZE => {
@@ -4617,17 +4563,15 @@ unsafe extern "system" fn wnd_proc(
                                 CMD_GROUP_SIZE => GroupBy::Size,
                                 _ => GroupBy::None,
                             };
-                            let key = folder_sort_key(&state.tab().location);
-                            let view = {
+                            {
                                 let tab = state.tab_mut();
                                 if tab.group_by != new_group {
                                     tab.group_by = new_group;
                                     tab.collapsed_groups.clear();
                                 }
                                 rebuild_filtered_indices(tab);
-                                (tab.sort_field, tab.sort_order, tab.group_by)
-                            };
-                            state.folder_views.insert(key, view);
+                            }
+                            remember_active_view(state);
                         }
                         CMD_VIEW_EXTRA_LARGE | CMD_VIEW_LARGE | CMD_VIEW_MEDIUM | CMD_VIEW_SMALL
                         | CMD_VIEW_LIST | CMD_VIEW_DETAILS | CMD_VIEW_TILES | CMD_VIEW_CONTENT => {
@@ -4641,43 +4585,19 @@ unsafe extern "system" fn wnd_proc(
                                 CMD_VIEW_CONTENT => ViewMode::Content,
                                 _ => ViewMode::Details,
                             };
-                            let key = folder_sort_key(&state.tab().location);
                             {
                                 let tab = state.tab_mut();
                                 tab.view_mode = new_mode;
                                 tab.scroll_y = 0;
                                 rebuild_filtered_indices(tab);
                             }
-                            if state.locked_folder_views.contains_key(&key) {
-                                state.locked_folder_views.insert(key, new_mode);
-                                save_locked_views(&state.locked_folder_views);
-                            } else {
-                                state.default_view_mode = new_mode;
-                            }
+                            remember_active_view(state);
                             state.status_note = Some(format!(
                                 "View: {}",
                                 view_mode_display_name(new_mode)
                             ));
                             evict_explorer_thumbnails(state);
                             schedule_mem_trim(state.hwnd());
-                        }
-                        CMD_VIEW_LOCK_FOLDER => {
-                            if state.tab().location != Location::ThisPc {
-                                let key = folder_sort_key(&state.tab().location);
-                                if state.locked_folder_views.remove(&key).is_some() {
-                                    save_locked_views(&state.locked_folder_views);
-                                    state.status_note =
-                                        Some("Unlocked view for this folder".to_string());
-                                } else {
-                                    let vm = state.tab().view_mode;
-                                    state.locked_folder_views.insert(key, vm);
-                                    save_locked_views(&state.locked_folder_views);
-                                    state.status_note = Some(format!(
-                                        "Locked view ({}) to this folder",
-                                        view_mode_display_name(vm)
-                                    ));
-                                }
-                            }
                         }
                         CMD_VIEW_PREVIEW => {
                             if state.preview.open {
@@ -5206,7 +5126,6 @@ unsafe fn show_view_menu(
     preview_open: bool,
     dual_pane: bool,
     show_hidden: bool,
-    is_view_locked: bool,
 ) {
     let show_hdr = win_lite_core::i18n::tr("exp.show", "Show").to_uppercase();
     let items = [
@@ -5234,13 +5153,6 @@ unsafe fn show_view_menu(
         MenuItem::action(CMD_VIEW_CONTENT, &view_mode_display_name(ViewMode::Content))
             .with_glyph("\u{E8FD}")
             .with_checked(view_mode == ViewMode::Content),
-        MenuItem::separator(),
-        MenuItem::action(
-            CMD_VIEW_LOCK_FOLDER,
-            &win_lite_core::i18n::tr("exp.lock_folder_view", "Lock view to this folder"),
-        )
-        .with_glyph("\u{E72E}")
-        .with_checked(is_view_locked),
         MenuItem::separator(),
         MenuItem::action(
             CMD_VIEW_PREVIEW,

@@ -236,6 +236,17 @@ pub enum DisplayRow {
     },
 }
 
+/// How one folder is shown. Remembered per folder, across restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderView {
+    pub view_mode: ViewMode,
+    pub sort_field: SortField,
+    pub sort_order: SortOrder,
+    pub group_by: GroupBy,
+}
+
+pub type FolderViews = std::collections::HashMap<String, FolderView>;
+
 #[derive(Debug, Clone)]
 pub struct TabState {
     pub location: Location,
@@ -405,7 +416,9 @@ pub struct SessionPane {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionData {
-    pub restore_on_launch: bool,
+    /// Reopen these tabs on the next start. Off unless the user turns it on: the app starts at
+    /// This PC.
+    pub restore_tabs: bool,
     pub dual_pane: bool,
     pub active_pane: usize,
     pub show_hidden: bool,
@@ -413,7 +426,7 @@ pub struct SessionData {
 }
 
 impl SessionData {
-    pub fn from_dual_pane(dp: &DualPaneState, show_hidden: bool, restore_on_launch: bool) -> Self {
+    pub fn from_dual_pane(dp: &DualPaneState, show_hidden: bool, restore_tabs: bool) -> Self {
         let to_pane = |p: &PaneState| SessionPane {
             active_tab: p.active_tab,
             tabs: p
@@ -429,7 +442,7 @@ impl SessionData {
                 .collect(),
         };
         Self {
-            restore_on_launch,
+            restore_tabs,
             dual_pane: dp.enabled,
             active_pane: dp.active_pane.min(1),
             show_hidden,
@@ -441,7 +454,7 @@ impl SessionData {
         let mut out = String::with_capacity(512);
         out.push_str("{\n");
         out.push_str(&format!("  \"version\": 1,\n"));
-        out.push_str(&format!("  \"restore_on_launch\": {},\n", self.restore_on_launch));
+        out.push_str(&format!("  \"restore_tabs\": {},\n", self.restore_tabs));
         out.push_str(&format!("  \"dual_pane\": {},\n", self.dual_pane));
         out.push_str(&format!("  \"active_pane\": {},\n", self.active_pane.min(1)));
         out.push_str(&format!("  \"show_hidden\": {},\n", self.show_hidden));
@@ -480,11 +493,11 @@ impl SessionData {
     pub fn from_json(src: &str) -> Option<Self> {
         let mut p = JsonParser::new(src);
         let root = p.parse_value()?.into_object()?;
-        let restore_on_launch = root
+        let restore_tabs = root
             .iter()
-            .find(|(k, _)| k == "restore_on_launch")
+            .find(|(k, _)| k == "restore_tabs")
             .and_then(|(_, v)| v.as_bool())
-            .unwrap_or(true);
+            .unwrap_or(false);
         let dual_pane = root
             .iter()
             .find(|(k, _)| k == "dual_pane")
@@ -585,7 +598,7 @@ impl SessionData {
         };
 
         Some(Self {
-            restore_on_launch,
+            restore_tabs,
             dual_pane,
             active_pane,
             show_hidden,
@@ -1154,60 +1167,61 @@ pub fn save_quick_access(items: &[(String, String)]) {
     }
 }
 
-pub fn locked_views_file_path() -> Option<PathBuf> {
+pub fn folder_views_file_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|base| base.join("MyExplorer").join("locked_views.json"))
+        .map(|base| base.join("MyExplorer").join("folder_views.json"))
 }
 
-pub fn locked_views_to_json(map: &std::collections::HashMap<String, ViewMode>) -> String {
+pub fn folder_views_to_json(map: &FolderViews) -> String {
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort();
     let mut out = String::from("[\n");
     for (i, k) in keys.iter().enumerate() {
-        let vm = map[*k];
+        let view = map[*k];
         let comma = if i + 1 < keys.len() { "," } else { "" };
         out.push_str(&format!(
-            "  {{\"key\": \"{}\", \"view_mode\": \"{}\"}}{comma}\n",
+            "  {{\"key\": \"{}\", \"view_mode\": \"{}\", \"sort_field\": \"{}\", \"sort_order\": \"{}\", \"group_by\": \"{}\"}}{comma}\n",
             json_escape(k),
-            vm.as_str()
+            view.view_mode.as_str(),
+            view.sort_field.as_str(),
+            view.sort_order.as_str(),
+            view.group_by.as_str()
         ));
     }
     out.push_str("]\n");
     out
 }
 
-pub fn locked_views_from_json(raw: &str) -> Option<std::collections::HashMap<String, ViewMode>> {
+pub fn folder_views_from_json(raw: &str) -> Option<FolderViews> {
     let mut parser = JsonParser::new(raw);
     let val = parser.parse_value()?;
     let arr = val.as_array()?;
-    let mut map = std::collections::HashMap::with_capacity(arr.len());
+    let mut map = FolderViews::with_capacity(arr.len());
     for el in arr {
         let obj = el.as_object()?;
-        let key = obj
-            .iter()
-            .find(|(k, _)| k == "key")
-            .and_then(|(_, v)| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let vm_str = obj
-            .iter()
-            .find(|(k, _)| k == "view_mode")
-            .and_then(|(_, v)| v.as_str())?;
-        map.insert(key.to_string(), ViewMode::parse(vm_str));
+        let text = |name: &str| obj.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.as_str());
+        let key = text("key").map(str::trim).filter(|s| !s.is_empty())?;
+        let view = FolderView {
+            view_mode: ViewMode::parse(text("view_mode")?),
+            sort_field: SortField::parse(text("sort_field")?),
+            sort_order: SortOrder::parse(text("sort_order")?),
+            group_by: GroupBy::parse(text("group_by")?),
+        };
+        map.insert(key.to_string(), view);
     }
     Some(map)
 }
 
-pub fn save_locked_views_to_path(
+pub fn save_folder_views_to_path(
     path: &std::path::Path,
-    map: &std::collections::HashMap<String, ViewMode>,
+    map: &FolderViews,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating locked views dir: {e}"))?;
+            .map_err(|e| format!("Failed creating folder views dir: {e}"))?;
     }
-    let json = locked_views_to_json(map);
+    let json = folder_views_to_json(map);
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, &json).is_ok() {
         if std::fs::rename(&tmp, path).is_ok() {
@@ -1215,23 +1229,23 @@ pub fn save_locked_views_to_path(
         }
         let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::write(path, &json).map_err(|e| format!("Failed saving locked views: {e}"))
+    std::fs::write(path, &json).map_err(|e| format!("Failed saving folder views: {e}"))
 }
 
-pub fn load_locked_views_from_path(
+pub fn load_folder_views_from_path(
     path: &std::path::Path,
-) -> Option<std::collections::HashMap<String, ViewMode>> {
+) -> Option<FolderViews> {
     let raw = std::fs::read_to_string(path).ok()?;
-    locked_views_from_json(&raw)
+    folder_views_from_json(&raw)
 }
 
-pub fn load_locked_views() -> Option<std::collections::HashMap<String, ViewMode>> {
-    locked_views_file_path().and_then(|p| load_locked_views_from_path(&p))
+pub fn load_folder_views() -> Option<FolderViews> {
+    folder_views_file_path().and_then(|p| load_folder_views_from_path(&p))
 }
 
-pub fn save_locked_views(map: &std::collections::HashMap<String, ViewMode>) {
-    if let Some(path) = locked_views_file_path() {
-        let _ = save_locked_views_to_path(&path, map);
+pub fn save_folder_views(map: &FolderViews) {
+    if let Some(path) = folder_views_file_path() {
+        let _ = save_folder_views_to_path(&path, map);
     }
 }
 
@@ -1447,19 +1461,32 @@ mod tests {
     }
 
     #[test]
-    fn locked_views_json_roundtrips_and_handles_empty() {
-        let mut map = std::collections::HashMap::new();
-        map.insert("c:\\users\\demo\\pictures".to_string(), ViewMode::ExtraLargeIcons);
-        map.insert("c:\\users\\demo\\downloads".to_string(), ViewMode::Details);
-        map.insert("recycle bin".to_string(), ViewMode::Content);
-        let json = locked_views_to_json(&map);
-        let parsed = locked_views_from_json(&json).expect("valid locked views json");
-        assert_eq!(parsed, map);
+    fn folder_views_json_roundtrips_and_handles_empty() {
+        let mut map = FolderViews::new();
+        map.insert(
+            "c:\\users\\demo\\pictures".to_string(),
+            FolderView {
+                view_mode: ViewMode::ExtraLargeIcons,
+                sort_field: SortField::Modified,
+                sort_order: SortOrder::Desc,
+                group_by: GroupBy::Type,
+            },
+        );
+        map.insert(
+            "recycle bin".to_string(),
+            FolderView {
+                view_mode: ViewMode::Content,
+                sort_field: SortField::Size,
+                sort_order: SortOrder::Asc,
+                group_by: GroupBy::None,
+            },
+        );
+        let parsed = folder_views_from_json(&folder_views_to_json(&map));
+        assert_eq!(parsed, Some(map));
 
-        let empty = std::collections::HashMap::new();
-        let ejson = locked_views_to_json(&empty);
-        assert_eq!(locked_views_from_json(&ejson), Some(empty));
-        assert!(locked_views_from_json("{bad").is_none());
+        let empty = FolderViews::new();
+        assert_eq!(folder_views_from_json(&folder_views_to_json(&empty)), Some(empty));
+        assert!(folder_views_from_json("{bad").is_none());
     }
 
     #[test]
