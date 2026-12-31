@@ -49,7 +49,7 @@ Settings are JSON files in `%LOCALAPPDATA%\MyExplorer`, separate from Win-lite's
 
 ## Known issues from upstream
 
-- [Win-lite#24](https://github.com/Watchdogitsme/Win-lite/issues/24): Windows can freeze when right-clicking the Rust Explorer shortcut.
+- [Win-lite#24](https://github.com/Watchdogitsme/Win-lite/issues/24): Windows can freeze when right-clicking the Rust Explorer shortcut. The likely cause is QuickSearch, which suspends the Start menu process that "Pin to Start" appears to depend on. My Explorer does not include QuickSearch and never suspends other processes.
 
 ## Copying, moving and undo
 
