@@ -26,13 +26,13 @@ The app is `target\release\my-explorer.exe`. It takes an optional folder:
 
 ## Open folders with My Explorer
 
-After a release build, this makes folders and drives open in My Explorer for the current user. It needs no administrator rights.
+After a release build, this makes folders, drives and Win+E open in My Explorer for the current user. It needs no administrator rights.
 
 ```powershell
 .\rust-explorer\scripts\default-folder-app.ps1
 ```
 
-Add `-Restore` to give them back to File Explorer. The script copies the app to `%LOCALAPPDATA%\Programs\MyExplorer`, so run it again after each build. Win+E, Control Panel, and "Show in folder" in other apps still open File Explorer. Inside a File Explorer window, folders open in that window as usual; right-click one and choose "Open in My Explorer" to switch.
+Add `-Restore` to give them back to File Explorer. The script copies the app to `%LOCALAPPDATA%\Programs\MyExplorer`, so run it again after each build. Control Panel and "Show in folder" in other apps still open File Explorer. Inside a File Explorer window, folders open in that window as usual; right-click one and choose "Open in My Explorer" to switch.
 
 ## Settings
 

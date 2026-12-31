@@ -1,15 +1,15 @@
 <#
 .SYNOPSIS
-    Opens folders and drives with My Explorer for the current user, or undoes that.
+    Opens folders, drives and Win+E with My Explorer for the current user, or undoes that.
 .DESCRIPTION
     Copies the app and this script to %LOCALAPPDATA%\Programs\MyExplorer, so that cleaning
     the build folder cannot leave Windows without a folder app. Then registers three verbs
     for Directory and Drive under HKCU. File Explorer's own windows keep opening folders in
-    place; the Desktop and other programs use My Explorer.
+    place; the Desktop and other programs use My Explorer. Win+E gets its own command.
 
     Never touches the Folder class: it also covers Control Panel and other virtual folders.
 .PARAMETER Restore
-    Gives folders and drives back to File Explorer. The app and its settings stay.
+    Gives folders, drives and Win+E back to File Explorer. The app and its settings stay.
 #>
 param([switch]$Restore)
 $ErrorActionPreference = 'Stop'
@@ -27,11 +27,21 @@ $verbs = 'open', 'browse', 'myexplorer'
 $verbOrder = $verbs -join ','
 $never = 'System.ParsingName:="?"'
 $windowsFolderOpener = '{11dbb47c-a525-400b-9e80-a54615a090c0}'
+# What Win+E opens. Windows' own command stays under HKLM and returns when ours is removed.
+$winE = 'Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}'
+$winECommandKey = "$winE\shell\OpenNewWindow\command"
+$winECommand = "`"$exe`""
 $hkcu = [Microsoft.Win32.Registry]::CurrentUser
 
 function Get-DefaultValue([string]$Path) {
     $key = $hkcu.OpenSubKey($Path)
     if ($key) { try { $key.GetValue('') } finally { $key.Close() } }
+}
+
+function Test-Key([string]$Path) {
+    $key = $hkcu.OpenSubKey($Path)
+    if ($key) { $key.Close() }
+    [bool]$key
 }
 
 function Set-Value([string]$Path, [string]$Name, [string]$Value) {
@@ -59,6 +69,11 @@ function Remove-Registration {
         Remove-KeyIfEmpty $shell
         Remove-KeyIfEmpty "Software\Classes\$class"
     }
+    if ((Get-DefaultValue $winECommandKey) -eq $winECommand) {
+        $hkcu.DeleteSubKeyTree("$winE\shell\OpenNewWindow")
+        Remove-KeyIfEmpty "$winE\shell"
+        Remove-KeyIfEmpty $winE
+    }
 }
 
 function Update-Shell {
@@ -73,18 +88,23 @@ public static extern void SHChangeNotify(int id, uint flags, System.IntPtr a, Sy
 if ($Restore) {
     Remove-Registration
     Update-Shell
-    Write-Host 'Folders and drives open with File Explorer again.'
+    Write-Host 'Folders, drives and Win+E open File Explorer again.'
     return
 }
 
 # Someone else's registration is not ours to replace: undoing this could not bring it back.
 foreach ($class in $classes) {
     $shell = "Software\Classes\$class\shell"
-    $current = Get-DefaultValue "$shell\open\command"
     $verb = Get-DefaultValue $shell
-    if (($current -and $current -ne $command) -or ($verb -and $verb -notin 'open', $verbOrder)) {
-        throw "Another app already handles $class ($verb $current). Nothing was changed."
+    $taken = (Get-DefaultValue "$shell\open\command") -ne $command -and
+        ($verbs | Where-Object { Test-Key "$shell\$_" })
+    if ($taken -or ($verb -and $verb -notin 'open', $verbOrder)) {
+        throw "Another app already handles $class ($verb $taken). Nothing was changed."
     }
+}
+
+if ((Test-Key "$winE\shell\OpenNewWindow") -and (Get-DefaultValue $winECommandKey) -ne $winECommand) {
+    throw 'Another app already handles Win+E. Nothing was changed.'
 }
 
 $built = Join-Path $PSScriptRoot '..\..\target\release\my-explorer.exe'
@@ -109,10 +129,13 @@ try {
         Set-Value "$shell\myexplorer\command" '' $command
         Set-Value $shell '' $verbOrder
     }
+    Set-Value $winECommandKey '' $winECommand
+    # Empty, to hide Windows' own handler: it would win over the command.
+    Set-Value $winECommandKey 'DelegateExecute' ''
 } catch {
     Remove-Registration
     throw
 }
 Update-Shell
-Write-Host 'Folders and drives now open with My Explorer, except inside File Explorer. To undo, run:'
+Write-Host 'Folders, drives and Win+E now open My Explorer, except inside File Explorer. To undo, run:'
 Write-Host "& `"$(Join-Path $app 'default-folder-app.ps1')`" -Restore"
