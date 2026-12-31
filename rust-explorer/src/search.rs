@@ -120,7 +120,7 @@ fn find_below(
             let (root, todo, stop) = (&root, &todo, &stop);
             scope.spawn(move || {
                 while let Some(folder) = todo.next(stop) {
-                    let below = read_folder(root, &folder, text, show_hidden, &tx);
+                    let below = read_folder(root, &folder, text, show_hidden, stop, &tx);
                     todo.finish(below);
                 }
             });
@@ -159,12 +159,16 @@ fn read_folder(
     folder: &str,
     text: &str,
     show_hidden: bool,
+    stopped: &dyn Fn() -> bool,
     tx: &Sender<Vec<FileEntry>>,
 ) -> Vec<String> {
     let path = if folder.is_empty() { root.to_path_buf() } else { root.join(folder) };
     let mut below = Vec::new();
     let mut found = Vec::new();
     for item in fs::read_dir(path).into_iter().flatten().flatten() {
+        if stopped() {
+            break;
+        }
         let name = item.file_name().to_string_lossy().to_string();
         let Ok(meta) = item.metadata() else {
             continue;
@@ -270,6 +274,15 @@ mod tests {
         let (found, limited) = dir.find("file", false, 5);
         assert_eq!((found.len(), limited), (5, true));
         assert!(!dir.find("file", false, 20).1);
+
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        for i in 0..1000 {
+            dir.add(&format!("many/file{i}.txt"));
+        }
+        let mut found = 0;
+        let stopped = || checks.fetch_add(1, Ordering::Relaxed) > 200;
+        find_below(&dir.0.to_string_lossy(), "file", false, 5000, &stopped, |b| found += b.len());
+        assert!(found < 300, "kept reading a folder after the stop: {found}");
 
         let mut batches = 0;
         find_below(&dir.0.to_string_lossy(), "file", false, 100, &|| true, |_| batches += 1);

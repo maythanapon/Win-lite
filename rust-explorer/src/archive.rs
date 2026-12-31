@@ -170,10 +170,10 @@ pub fn unique_archive_path(parent_dir: &Path, base_stem: &str, fmt: ArchiveForma
 
 /// What to call each path inside the archive: relative to `parent_dir` if it is below it.
 pub fn relative_names_for_archive(paths: &[String], parent_dir: &str) -> Result<Vec<String>, String> {
-    let parent = format!("{}\\", parent_dir.trim_end_matches('\\')).to_lowercase();
+    let parent = format!("{}\\", parent_dir.trim_end_matches('\\'));
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
-        let below = p.get(..parent.len()).is_some_and(|start| start.to_lowercase() == parent);
+        let below = p.get(..parent.len()).is_some_and(|start| start.to_lowercase() == parent.to_lowercase());
         let name = if below { &p[parent.len()..] } else { file_name_from_str(p) };
         if !name.is_empty() && !out.iter().any(|existing: &String| existing == name) {
             out.push(name.to_string());
@@ -420,6 +420,9 @@ mod tests {
         assert!(relative_names_for_archive(&[], r"C:\x").is_err());
         let found = [r"C:\x\a.txt".to_string(), r"C:\X\deep\a.txt".to_string()];
         assert_eq!(relative_names_for_archive(&found, r"C:\x").unwrap(), ["a.txt", r"deep\a.txt"]);
+        // Lowercase \u{130} takes more bytes.
+        let turkish = ["C:\\\u{130}\\deep\\a.txt".to_string()];
+        assert_eq!(relative_names_for_archive(&turkish, "C:\\\u{130}").unwrap(), [r"deep\a.txt"]);
     }
 
     #[test]
