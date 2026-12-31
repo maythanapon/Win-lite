@@ -5,6 +5,7 @@ pub mod model;
 pub mod nav;
 pub mod preview;
 pub mod theme;
+pub mod this_pc;
 pub mod thumbs;
 #[cfg(windows)]
 pub mod transfer;

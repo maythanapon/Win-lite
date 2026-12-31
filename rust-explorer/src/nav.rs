@@ -613,6 +613,16 @@ pub fn same_drive(src: &str, dest_dir: &str) -> bool {
     !r1.is_empty() && r1 == r2
 }
 
+/// Keeps the first path on each drive: enough to tell which files would change drive.
+pub fn one_per_drive(paths: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .iter()
+        .filter(|p| seen.insert(drive_or_share_root(p)))
+        .cloned()
+        .collect()
+}
+
 /// Returns true if `src`'s immediate parent directory equals `dest_dir` (case-insensitive).
 pub fn is_same_parent(src: &str, dest_dir: &str) -> bool {
     let norm_src = normalize_win_path(src);

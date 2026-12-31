@@ -80,9 +80,9 @@ impl ViewMode {
 
     pub fn row_height_base(self) -> f32 {
         match self {
-            ViewMode::List => 26.0,
             ViewMode::Content => 52.0,
-            _ => 30.0,
+            // As tight as Windows' compact view, which uses 21.
+            _ => 22.0,
         }
     }
 }

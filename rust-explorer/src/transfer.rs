@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE};
 
 /// What a paste or drop did. Part of it can succeed even when `problem` is set.
 #[derive(Debug, Default)]
@@ -81,6 +82,27 @@ pub fn paste_files(
     Ok(report)
 }
 
+/// Whether dropping `src` into `dest_dir` moves it. Ctrl copies and Shift moves; otherwise it
+/// moves within a drive and copies to another one, like Windows does.
+fn drop_moves(src: &str, dest_dir: &str, ctrl_held: bool, shift_held: bool) -> bool {
+    if ctrl_held != shift_held {
+        shift_held
+    } else {
+        same_drive(src, dest_dir)
+    }
+}
+
+/// What `drop_files` would do, for the mouse pointer. Says "move" only if every source moves.
+pub fn drop_effect(sources: &[String], dest_dir: &str, ctrl_held: bool, shift_held: bool) -> DROPEFFECT {
+    let moves = !sources.is_empty()
+        && sources.iter().all(|src| drop_moves(src, dest_dir, ctrl_held, shift_held));
+    if moves {
+        DROPEFFECT_MOVE
+    } else {
+        DROPEFFECT_COPY
+    }
+}
+
 /// Drops files into `dest_dir` using Windows Explorer semantics: Ctrl forces Copy, Shift
 /// forces Move, default Moves on same drive and Copies across drives. Skips
 /// self/descendant drops and same-parent moves.
@@ -99,13 +121,7 @@ pub fn drop_files(
         if is_self_or_descendant(&src, &targets.dir) {
             continue;
         }
-        let is_move = if ctrl_held && !shift_held {
-            false
-        } else if shift_held && !ctrl_held {
-            true
-        } else {
-            same_drive(&src, &targets.dir)
-        };
+        let is_move = drop_moves(&src, &targets.dir, ctrl_held, shift_held);
         if is_move && is_same_parent(&src, &targets.dir) {
             continue;
         }

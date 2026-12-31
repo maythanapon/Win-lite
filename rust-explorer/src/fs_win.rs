@@ -5,7 +5,7 @@ use rust_explorer::model::{
     DriveInfo, FileEntry,
 };
 use rust_explorer::nav::{
-    is_wsl_root, maybe_extended_path, strip_extended_length_prefix, wsl_root_prefix,
+    is_wsl_root, maybe_extended_path, one_per_drive, strip_extended_length_prefix, wsl_root_prefix,
 };
 use rust_explorer::preview::win::{extract_shell_item_image, hbitmap_to_pbgra};
 use rust_explorer::preview::BoundedLruCache;
@@ -564,11 +564,10 @@ impl AsyncIconStore {
                                 )
                             }
                         }
-                        IconJob::Computer => extract_shfi_pixels(
-                            "C:\\Windows\\System32\\imageres.dll",
-                            FILE_ATTRIBUTE_NORMAL.0,
-                            false,
-                            item.size >= 28,
+                        // This PC itself. Its icon file would give the icon of .dll files.
+                        IconJob::Computer => extract_via_shell_item(
+                            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                            item.size,
                         ),
                         IconJob::Entry { path, ext, is_dir } => {
                             if *is_dir {
@@ -1201,10 +1200,15 @@ impl Drop for OwnedPidlList {
     }
 }
 
+/// Tells what a drop at a screen point would do: sources, Ctrl held, Shift held.
+pub type DropEffectAt = fn(HWND, POINT, &[String], bool, bool) -> DROPEFFECT;
+
 #[implement(IDropTarget)]
 struct ExplorerDropTarget {
     hwnd: HWND,
-    allow_drop: RefCell<bool>,
+    effect_at: DropEffectAt,
+    /// One dragged path per drive while files are over the window.
+    dragged: RefCell<Option<Vec<String>>>,
 }
 
 fn hdrop_format_etc() -> FORMATETC {
@@ -1217,14 +1221,71 @@ fn hdrop_format_etc() -> FORMATETC {
     }
 }
 
-fn compute_drag_effect(grfkeystate: MODIFIERKEYS_FLAGS, allow: bool) -> DROPEFFECT {
-    if !allow {
-        return DROPEFFECT_NONE;
+fn dragged_files(obj: &IDataObject) -> Vec<String> {
+    let mut files = Vec::new();
+    unsafe {
+        if let Ok(mut medium) = obj.GetData(&hdrop_format_etc()) {
+            let hdrop = HDROP(medium.u.hGlobal.0);
+            for i in 0..DragQueryFileW(hdrop, u32::MAX, None) {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if got > 0 {
+                        files.push(String::from_utf16_lossy(&buf[..got as usize]));
+                    }
+                }
+            }
+            ReleaseStgMedium(&mut medium);
+        }
     }
-    if (grfkeystate.0 & MK_CONTROL.0) != 0 && (grfkeystate.0 & MK_SHIFT.0) == 0 {
-        DROPEFFECT_COPY
-    } else {
-        DROPEFFECT_MOVE
+    files
+}
+
+/// Ctrl and Shift as the drop should see them. A source that does not allow moving gets a copy,
+/// and one that only allows moving is moved, unless Ctrl asks for a copy.
+fn drop_keys(keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT) -> (bool, bool) {
+    if (allowed.0 & DROPEFFECT_MOVE.0) == 0 {
+        return (true, false);
+    }
+    let ctrl = (keys.0 & MK_CONTROL.0) != 0;
+    if (allowed.0 & DROPEFFECT_COPY.0) == 0 && !ctrl {
+        return (false, true);
+    }
+    (ctrl, (keys.0 & MK_SHIFT.0) != 0)
+}
+
+impl ExplorerDropTarget {
+    fn effect(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
+        let dragged = self.dragged.borrow();
+        let Some(sources) = dragged.as_deref() else {
+            return DROPEFFECT_NONE;
+        };
+        let (ctrl, shift) = drop_keys(keys, allowed);
+        let wanted = (self.effect_at)(self.hwnd, POINT { x: pt.x, y: pt.y }, sources, ctrl, shift);
+        // Pinning a folder shows as a link, which not every source offers.
+        let wanted = if wanted == DROPEFFECT_LINK && (allowed.0 & DROPEFFECT_LINK.0) == 0 {
+            DROPEFFECT_COPY
+        } else {
+            wanted
+        };
+        DROPEFFECT(wanted.0 & allowed.0)
+    }
+
+    fn hover(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) {
+        unsafe {
+            if !effect.is_null() {
+                *effect = self.effect(keys, pt, *effect);
+            }
+            if self.dragged.borrow().is_some() {
+                let _ = PostMessageW(
+                    self.hwnd,
+                    WM_EXPLORER_DRAG_OVER,
+                    WPARAM(pt.x as isize as usize),
+                    LPARAM(pt.y as isize),
+                );
+            }
+        }
     }
 }
 
@@ -1236,26 +1297,10 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let has_hdrop = if let Some(obj) = pdataobj {
-            let fmt = hdrop_format_etc();
-            unsafe { obj.QueryGetData(&fmt) == S_OK }
-        } else {
-            false
-        };
-        *self.allow_drop.borrow_mut() = has_hdrop;
-        unsafe {
-            if !pdweffect.is_null() {
-                *pdweffect = compute_drag_effect(grfkeystate, has_hdrop);
-            }
-            if has_hdrop {
-                let _ = PostMessageW(
-                    self.hwnd,
-                    WM_EXPLORER_DRAG_OVER,
-                    WPARAM(pt.x as isize as usize),
-                    LPARAM(pt.y as isize),
-                );
-            }
-        }
+        *self.dragged.borrow_mut() = pdataobj
+            .filter(|obj| unsafe { obj.QueryGetData(&hdrop_format_etc()) } == S_OK)
+            .map(|obj| one_per_drive(&dragged_files(obj)));
+        self.hover(grfkeystate, pt, pdweffect);
         Ok(())
     }
 
@@ -1265,25 +1310,12 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let allow = *self.allow_drop.borrow();
-        unsafe {
-            if !pdweffect.is_null() {
-                *pdweffect = compute_drag_effect(grfkeystate, allow);
-            }
-            if allow {
-                let _ = PostMessageW(
-                    self.hwnd,
-                    WM_EXPLORER_DRAG_OVER,
-                    WPARAM(pt.x as isize as usize),
-                    LPARAM(pt.y as isize),
-                );
-            }
-        }
+        self.hover(grfkeystate, pt, pdweffect);
         Ok(())
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
-        *self.allow_drop.borrow_mut() = false;
+        *self.dragged.borrow_mut() = None;
         unsafe {
             let _ = PostMessageW(self.hwnd, WM_EXPLORER_DRAG_LEAVE, WPARAM(0), LPARAM(0));
         }
@@ -1297,72 +1329,50 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let allow = *self.allow_drop.borrow();
-        *self.allow_drop.borrow_mut() = false;
-        if !allow {
-            unsafe {
-                if !pdweffect.is_null() {
-                    *pdweffect = DROPEFFECT_NONE;
-                }
-                let _ = PostMessageW(self.hwnd, WM_EXPLORER_DRAG_LEAVE, WPARAM(0), LPARAM(0));
-            }
-            return Ok(());
-        }
-
-        let Some(obj) = pdataobj else {
-            return Ok(());
+        let allowed = if pdweffect.is_null() {
+            DROPEFFECT_COPY
+        } else {
+            unsafe { *pdweffect }
         };
-        let fmt = hdrop_format_etc();
-        let mut files = Vec::new();
-        unsafe {
-            if let Ok(mut medium) = obj.GetData(&fmt) {
-                let hdrop = HDROP(medium.u.hGlobal.0);
-                let count = DragQueryFileW(hdrop, u32::MAX, None);
-                for i in 0..count {
-                    let len = DragQueryFileW(hdrop, i, None);
-                    if len > 0 {
-                        let mut buf = vec![0u16; (len + 1) as usize];
-                        let got = DragQueryFileW(hdrop, i, Some(&mut buf));
-                        if got > 0 {
-                            files.push(String::from_utf16_lossy(&buf[..got as usize]));
-                        }
-                    }
-                }
-                ReleaseStgMedium(&mut medium);
-            }
-        }
-
-        let ctrl_held = (grfkeystate.0 & MK_CONTROL.0) != 0;
-        let shift_held = (grfkeystate.0 & MK_SHIFT.0) != 0;
+        let effect = self.effect(grfkeystate, pt, allowed);
+        *self.dragged.borrow_mut() = None;
+        let files = match pdataobj {
+            Some(obj) if effect != DROPEFFECT_NONE => dragged_files(obj),
+            _ => Vec::new(),
+        };
+        let effect = if files.is_empty() { DROPEFFECT_NONE } else { effect };
+        // We move the files ourselves. A source that is told "move" may delete them too, even
+        // while they are still being copied.
+        let reported = if effect == DROPEFFECT_MOVE { DROPEFFECT_NONE } else { effect };
         unsafe {
             if !pdweffect.is_null() {
-                *pdweffect = compute_drag_effect(grfkeystate, !files.is_empty());
+                *pdweffect = reported;
             }
-            if !files.is_empty() {
-                let payload = Box::new(DropPayload {
-                    files,
-                    screen_x: pt.x,
-                    screen_y: pt.y,
-                    ctrl_held,
-                    shift_held,
-                });
-                let ptr = Box::into_raw(payload);
-                if PostMessageW(self.hwnd, WM_EXPLORER_DROP, WPARAM(0), LPARAM(ptr as isize)).is_err()
-                {
-                    drop(Box::from_raw(ptr));
-                }
-            } else {
+            if files.is_empty() {
                 let _ = PostMessageW(self.hwnd, WM_EXPLORER_DRAG_LEAVE, WPARAM(0), LPARAM(0));
+                return Ok(());
+            }
+            let (ctrl_held, shift_held) = drop_keys(grfkeystate, allowed);
+            let ptr = Box::into_raw(Box::new(DropPayload {
+                files,
+                screen_x: pt.x,
+                screen_y: pt.y,
+                ctrl_held,
+                shift_held,
+            }));
+            if PostMessageW(self.hwnd, WM_EXPLORER_DROP, WPARAM(0), LPARAM(ptr as isize)).is_err() {
+                drop(Box::from_raw(ptr));
             }
         }
         Ok(())
     }
 }
 
-pub fn register_drop_target(hwnd: HWND) -> bool {
+pub fn register_drop_target(hwnd: HWND, effect_at: DropEffectAt) -> bool {
     let target: IDropTarget = ExplorerDropTarget {
         hwnd,
-        allow_drop: RefCell::new(false),
+        effect_at,
+        dragged: RefCell::new(None),
     }
     .into();
     unsafe { RegisterDragDrop(hwnd, &target).is_ok() }
@@ -1397,19 +1407,15 @@ impl IDropSource_Impl for ExplorerDropSource_Impl {
     }
 }
 
-/// Initiates a synchronous OLE drag-and-drop operation for the given files/folders.
-/// Must be called on the UI thread WITHOUT holding `STATE.lock()`.
-pub fn start_drag_drop(paths: &[String]) -> DROPEFFECT {
-    if paths.is_empty() {
-        return DROPEFFECT_NONE;
-    }
+/// The dragged files as the shell hands them out.
+fn files_data_object(paths: &[String]) -> Option<IDataObject> {
     unsafe {
-        let first_w = to_wide(&paths[0]);
+        let first_w = to_wide(paths.first()?);
         let mut first_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
         if SHParseDisplayName(PCWSTR(first_w.as_ptr()), None, &mut first_pidl, 0, None).is_err()
             || first_pidl.is_null()
         {
-            return DROPEFFECT_NONE;
+            return None;
         }
 
         let mut owned = OwnedPidlList(vec![first_pidl]);
@@ -1420,7 +1426,7 @@ pub fn start_drag_drop(paths: &[String]) -> DROPEFFECT {
         if SHBindToParent::<IShellFolder>(first_pidl, Some(&mut first_child)).is_ok()
             && !first_child.is_null()
         {
-            if let Some(parent_p) = Path::new(&paths[0]).parent() {
+            if let Some(parent_p) = Path::new(paths.first()?).parent() {
                 let p_str = parent_p.to_string_lossy();
                 let pw = to_wide(&p_str);
                 let _ = SHParseDisplayName(PCWSTR(pw.as_ptr()), None, &mut parent_copy_ptr, 0, None);
@@ -1444,16 +1450,23 @@ pub fn start_drag_drop(paths: &[String]) -> DROPEFFECT {
             }
         }
 
-        let data_obj: IDataObject = match if !parent_copy_ptr.is_null() && !child_ptrs.is_empty() {
+        if !parent_copy_ptr.is_null() && !child_ptrs.is_empty() {
             SHCreateDataObject(Some(parent_copy_ptr as *const _), Some(&child_ptrs), None)
         } else {
             let full_ptrs: Vec<*const ITEMIDLIST> = vec![first_pidl as *const ITEMIDLIST];
             SHCreateDataObject(None, Some(&full_ptrs), None)
-        } {
-            Ok(obj) => obj,
-            Err(_) => return DROPEFFECT_NONE,
-        };
+        }
+        .ok()
+    }
+}
 
+/// Initiates a synchronous OLE drag-and-drop operation for the given files/folders.
+/// Must be called on the UI thread WITHOUT holding `STATE.lock()`.
+pub fn start_drag_drop(paths: &[String]) -> DROPEFFECT {
+    let Some(data_obj) = files_data_object(paths) else {
+        return DROPEFFECT_NONE;
+    };
+    unsafe {
         let drop_src: IDropSource = ExplorerDropSource.into();
         let mut effect = DROPEFFECT_NONE;
         let hr = DoDragDrop(
@@ -1467,5 +1480,86 @@ pub fn start_drag_drop(paths: &[String]) -> DROPEFFECT {
         } else {
             DROPEFFECT_NONE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_explorer::transfer::drop_effect;
+
+    const ALL: DROPEFFECT = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
+    const LEFT: MODIFIERKEYS_FLAGS = MK_LBUTTON;
+
+    fn to_other_drive(_: HWND, _: POINT, files: &[String], ctrl: bool, shift: bool) -> DROPEFFECT {
+        drop_effect(files, r"Q:\dest", ctrl, shift)
+    }
+
+    fn to_same_drive(_: HWND, _: POINT, files: &[String], ctrl: bool, shift: bool) -> DROPEFFECT {
+        drop_effect(files, &dragged_file(), ctrl, shift)
+    }
+
+    fn dragged_file() -> String {
+        std::env::current_exe().unwrap().to_string_lossy().to_string()
+    }
+
+    fn to_pin(_: HWND, _: POINT, _: &[String], _: bool, _: bool) -> DROPEFFECT {
+        DROPEFFECT_LINK
+    }
+
+    /// Drags a real file over a target: (pointer while over it, what the
+    /// source is told after the drop).
+    fn drag(effect_at: DropEffectAt, keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT) -> (DROPEFFECT, DROPEFFECT) {
+        assert!(init_ole());
+        let target: IDropTarget = ExplorerDropTarget {
+            hwnd: HWND::default(),
+            effect_at,
+            dragged: RefCell::new(None),
+        }
+        .into();
+        let pt = POINTL::default();
+        let obj = files_data_object(&[dragged_file()]).unwrap();
+        unsafe {
+            let mut entered = allowed;
+            target.DragEnter(&obj, keys, pt, &mut entered).unwrap();
+            let mut over = allowed;
+            target.DragOver(keys, pt, &mut over).unwrap();
+            assert_eq!(entered, over);
+            let mut dropped = allowed;
+            target.Drop(&obj, keys, pt, &mut dropped).unwrap();
+            (over, dropped)
+        }
+    }
+
+    #[test]
+    fn pointer_shows_copy_to_another_drive_and_move_within_one() {
+        assert_eq!(drag(to_other_drive, LEFT, ALL).0, DROPEFFECT_COPY);
+        assert_eq!(drag(to_other_drive, LEFT | MK_SHIFT, ALL).0, DROPEFFECT_MOVE);
+        assert_eq!(drag(to_same_drive, LEFT, ALL).0, DROPEFFECT_MOVE);
+        assert_eq!(drag(to_same_drive, LEFT | MK_CONTROL, ALL).0, DROPEFFECT_COPY);
+    }
+
+    #[test]
+    fn source_is_never_told_to_delete_what_was_dropped() {
+        assert_eq!(drag(to_other_drive, LEFT, ALL).1, DROPEFFECT_COPY);
+        assert_eq!(drag(to_same_drive, LEFT, ALL).1, DROPEFFECT_NONE);
+    }
+
+    #[test]
+    fn a_source_that_forbids_moving_gets_a_copy() {
+        assert_eq!(drag(to_same_drive, LEFT, DROPEFFECT_COPY).0, DROPEFFECT_COPY);
+        assert_eq!(drop_keys(LEFT, DROPEFFECT_COPY), (true, false));
+    }
+
+    #[test]
+    fn a_source_that_only_allows_moving_is_moved_unless_ctrl_asks_for_a_copy() {
+        assert_eq!(drag(to_other_drive, LEFT, DROPEFFECT_MOVE).0, DROPEFFECT_MOVE);
+        assert_eq!(drag(to_other_drive, LEFT | MK_CONTROL, DROPEFFECT_MOVE).0, DROPEFFECT_NONE);
+    }
+
+    #[test]
+    fn pinning_shows_a_link_when_the_source_offers_one() {
+        assert_eq!(drag(to_pin, LEFT, ALL).0, DROPEFFECT_LINK);
+        assert_eq!(drag(to_pin, LEFT, DROPEFFECT_COPY).0, DROPEFFECT_COPY);
     }
 }

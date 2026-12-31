@@ -17,11 +17,13 @@ use rust_explorer::archive::win::{compress_paths, extract_archive};
 use rust_explorer::archive::{archive_stem, is_supported_archive, ArchiveFormat};
 use rust_explorer::frequent::unpinned_frequent;
 use rust_explorer::frequent::win::{spawn_frequent_load, WM_EXPLORER_FREQUENT_READY};
+use rust_explorer::this_pc::win::{spawn_downloads_load, WM_EXPLORER_DOWNLOADS_READY};
+use rust_explorer::this_pc::{CardGrid, Download};
 use rust_explorer::gesture::{
     step_zoom, GestureAction, GestureTracker, NavAction, WheelAction,
 };
 use rust_explorer::model::{
-    finalize_rename_name, folder_display_name, format_drive_gb, format_size,
+    finalize_rename_name, folder_display_name, format_drive_gb, format_size, format_unix_timestamp,
     is_quick_access_pinned, load_folder_views, load_quick_access, load_session_from_path,
     move_quick_access, normalize_address_input, pin_quick_access, rename_quick_access,
     reorder_quick_access, save_folder_views, save_quick_access, save_session_to_path,
@@ -42,7 +44,7 @@ use rust_explorer::theme::{
     parse_colorization_argb, save_shared_theme_preset, BackdropKind, ExplorerPalette, Rgba,
     ThemeMode, ThemePreset, WINLITE_CONFIG_BROADCAST_MSG, WINLITE_THEME_BROADCAST_MSG,
 };
-use rust_explorer::transfer::{drop_files, paste_files, TransferReport};
+use rust_explorer::transfer::{drop_effect, drop_files, paste_files, TransferReport};
 use rust_explorer::undo::win::{
     delete_recycle_bin_by_fs_paths, enumerate_recycle_bin_entries, execute_redo, execute_undo,
     restore_all_recycle_bin, restore_recycle_bin_by_fs_paths, Conflict,
@@ -72,7 +74,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::System::Ole::DROPEFFECT_NONE;
+use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_LINK, DROPEFFECT_NONE};
 use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
@@ -192,8 +194,7 @@ const NAV_BAR_H: f32 = 46.0;
 const CMD_BAR_H: f32 = 40.0;
 const STATUS_BAR_H: f32 = 28.0;
 const SIDEBAR_W: f32 = 220.0;
-const COL_HEADER_H: f32 = 32.0;
-const ROW_H: f32 = 30.0;
+const COL_HEADER_H: f32 = 28.0;
 const SCROLLBAR_W: f32 = 10.0;
 
 const CMD_OPEN: usize = 2001;
@@ -307,6 +308,7 @@ enum HitAction {
     GroupToggle(usize, String),
     DriveCard(usize, usize),
     QuickCard(usize, usize),
+    DownloadCard(usize, usize),
     ListRow(usize, usize),
     ScrollbarTrack(usize),
     SettingsToggle,
@@ -315,6 +317,14 @@ enum HitAction {
     ThemeSelect(ThemePreset),
     PreviewBackdrop,
     PreviewModal,
+}
+
+/// A drive, folder or file on the This PC page.
+#[derive(Debug, Clone, PartialEq)]
+struct Card {
+    pane: usize,
+    path: String,
+    is_file: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +403,9 @@ struct ExplorerState {
     quick_dirs: Vec<(String, String)>,
     /// As listed by Windows; `unpinned_frequent` picks the ones to show.
     frequent_dirs: Vec<(String, String)>,
+    /// The newest files in Downloads, for This PC.
+    downloads: Vec<Download>,
+    selected_card: Option<Card>,
     wsl_distros: Vec<String>,
     folder_views: FolderViews,
     show_hidden: bool,
@@ -642,7 +655,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
         let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(small_icon.0 as isize));
 
         apply_win11_dwm(hwnd, initial_preset, sys_mode);
-        let _ = register_drop_target(hwnd);
+        let _ = register_drop_target(hwnd, drop_effect_at);
 
         D2D.with(|cell| {
             *cell.borrow_mut() = D2dRenderer::new(hwnd).ok();
@@ -690,6 +703,8 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
                 drives: enumerate_drives(),
                 quick_dirs: load_quick_access().unwrap_or_else(quick_access_dirs),
                 frequent_dirs: Vec::new(),
+                downloads: Vec::new(),
+                selected_card: None,
                 wsl_distros: enumerate_wsl_distros(),
                 folder_views,
                 show_hidden,
@@ -760,6 +775,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
 
         sync_watcher();
         spawn_frequent_load(hwnd);
+        spawn_downloads_load(hwnd);
         schedule_mem_trim(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
 
@@ -1085,6 +1101,7 @@ fn navigate_active_tab(state: &mut ExplorerState, loc: Location) {
     let show_hidden = state.show_hidden;
     if loc == Location::ThisPc {
         state.drives = enumerate_drives();
+        spawn_downloads_load(state.hwnd());
         state.wsl_distros = enumerate_wsl_distros();
     } else if matches!(&loc, Location::Dir(p) if is_wsl_root(p)) {
         state.wsl_distros = enumerate_wsl_distros();
@@ -1144,6 +1161,7 @@ fn refresh_active_tab(state: &mut ExplorerState) {
     let show_hidden = state.show_hidden;
     if state.tab().location == Location::ThisPc {
         state.drives = enumerate_drives();
+        spawn_downloads_load(state.hwnd());
     }
     load_tab_contents(state.tab_mut(), show_hidden);
     state.status_note = None;
@@ -1251,6 +1269,17 @@ fn compute_quick_insert_slot(rects: &[RECT], y: i32) -> usize {
         }
     }
     rects.len()
+}
+
+/// What dropping `sources` at a screen point would do, for the mouse pointer.
+fn drop_effect_at(hwnd: HWND, mut pt: POINT, sources: &[String], ctrl_held: bool, shift_held: bool) -> DROPEFFECT {
+    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+    let target = STATE.lock().as_ref().and_then(|state| resolve_drop_target(state, pt.x, pt.y).0);
+    match target {
+        Some(DropTarget::CopyMoveToDir(dest)) => drop_effect(sources, &dest, ctrl_held, shift_held),
+        Some(DropTarget::PinToQuickAccess) => DROPEFFECT_LINK,
+        None => DROPEFFECT_NONE,
+    }
 }
 
 fn resolve_drop_target(
@@ -1367,6 +1396,7 @@ fn open_new_tab(state: &mut ExplorerState, loc: Location, select_path: Option<&s
     let show_hidden = state.show_hidden;
     if loc == Location::ThisPc {
         state.drives = enumerate_drives();
+        spawn_downloads_load(state.hwnd());
         state.wsl_distros = enumerate_wsl_distros();
     } else if matches!(&loc, Location::Dir(p) if is_wsl_root(p)) {
         state.wsl_distros = enumerate_wsl_distros();
@@ -1414,6 +1444,26 @@ fn close_tab(state: &mut ExplorerState, idx: usize) -> bool {
 }
 
 /// Navigates into folder OR returns a file path to launch asynchronously after releasing `STATE`.
+fn card_at(state: &ExplorerState, action: &HitAction) -> Option<Card> {
+    let (pane, path, is_file) = match action {
+        HitAction::DriveCard(pane, i) => (*pane, state.drives.get(*i)?.root.clone(), false),
+        HitAction::QuickCard(pane, i) => (*pane, state.quick_dirs.get(*i)?.1.clone(), false),
+        HitAction::DownloadCard(pane, i) => (*pane, state.downloads.get(*i)?.path.clone(), true),
+        _ => return None,
+    };
+    Some(Card { pane, path, is_file })
+}
+
+/// Goes to the card's folder, or returns the file to launch.
+fn open_card(state: &mut ExplorerState, card: Card) -> Option<String> {
+    if card.is_file {
+        return Some(card.path);
+    }
+    state.panes.set_active_pane(card.pane);
+    navigate_active_tab(state, Location::Dir(card.path));
+    None
+}
+
 fn activate_selected_row(state: &mut ExplorerState, row: usize) -> Option<String> {
     if state.tab().location == Location::RecycleBin {
         state.status_note = Some("Click Restore to recover this item".to_string());
@@ -1940,7 +1990,7 @@ fn collect_selected_paths(state: &ExplorerState) -> Vec<String> {
 }
 
 fn row_height_px(scale: f32, zoom: f32) -> i32 {
-    px((ROW_H * zoom).round() as i32, scale).max(16)
+    px((ViewMode::Details.row_height_base() * zoom).round() as i32, scale).max(16)
 }
 
 unsafe fn save_window_state_now(hwnd: HWND) {
@@ -2360,6 +2410,26 @@ unsafe extern "system" fn wnd_proc(
                     match guard.as_mut() {
                         Some(state) if state.frequent_dirs != folders => {
                             state.frequent_dirs = folders;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if changed {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_EXPLORER_DOWNLOADS_READY => {
+            let ptr = lparam.0 as *mut Vec<Download>;
+            if !ptr.is_null() {
+                let files = *Box::from_raw(ptr);
+                let changed = {
+                    let mut guard = STATE.lock();
+                    match guard.as_mut() {
+                        Some(state) if state.downloads != files => {
+                            state.downloads = files;
                             true
                         }
                         _ => false,
@@ -2889,6 +2959,13 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                 }
                             }
+                            x if x == VK_RETURN.0 && state.tab().location == Location::ThisPc => {
+                                let pane = state.active_pane_idx();
+                                if let Some(card) = state.selected_card.clone().filter(|c| c.pane == pane) {
+                                    deferred_file = open_card(state, card);
+                                    need_watcher_sync = deferred_file.is_none();
+                                }
+                            }
                             x if x == VK_RETURN.0 => {
                                 if let Some(row) = state.tab().focused_idx {
                                     deferred_file = activate_selected_row(state, row);
@@ -3363,6 +3440,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
 
+                    state.selected_card = action.as_ref().and_then(|a| card_at(state, a));
                     if let Some(act) = action {
                         match act {
                             HitAction::SettingsToggle => {
@@ -3663,19 +3741,10 @@ unsafe extern "system" fn wnd_proc(
                                     state.drag_candidate = Some((x, y, pane, row));
                                 }
                             }
-                            HitAction::DriveCard(pane, i) => {
+                            HitAction::DriveCard(pane, _)
+                            | HitAction::QuickCard(pane, _)
+                            | HitAction::DownloadCard(pane, _) => {
                                 state.panes.set_active_pane(pane);
-                                if let Some(d) = state.drives.get(i).cloned() {
-                                    navigate_active_tab(state, Location::Dir(d.root));
-                                    need_watcher_sync = true;
-                                }
-                            }
-                            HitAction::QuickCard(pane, i) => {
-                                state.panes.set_active_pane(pane);
-                                if let Some((_, p)) = state.quick_dirs.get(i).cloned() {
-                                    navigate_active_tab(state, Location::Dir(p));
-                                    need_watcher_sync = true;
-                                }
                             }
                             HitAction::ScrollbarTrack(pane) => {
                                 state.panes.set_active_pane(pane);
@@ -3847,6 +3916,10 @@ unsafe extern "system" fn wnd_proc(
                             if launch_file.is_none() {
                                 need_watcher_sync = true;
                             }
+                            repaint = true;
+                        } else if let Some(card) = card_at(state, &state.hitboxes[idx].action) {
+                            launch_file = open_card(state, card);
+                            need_watcher_sync = launch_file.is_none();
                             repaint = true;
                         }
                     }
@@ -5019,6 +5092,7 @@ unsafe extern "system" fn wnd_proc(
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) != 0 {
                 spawn_frequent_load(hwnd);
+                spawn_downloads_load(hwnd);
                 let _ = InvalidateRect(hwnd, None, false);
             } else {
                 schedule_mem_trim(hwnd);
@@ -5483,6 +5557,8 @@ struct PaintSnapshot {
     drives: Vec<DriveInfo>,
     quick_dirs: Vec<(String, String)>,
     frequent_dirs: Vec<(String, String)>,
+    downloads: Vec<Download>,
+    selected_card: Option<Card>,
     wsl_distros: Vec<String>,
     sidebar_dragging_idx: Option<usize>,
     sidebar_drag_insert_idx: Option<usize>,
@@ -5623,53 +5699,80 @@ fn paint_pane(
     let list_icon_lookup = if snap.zoom_scale >= 1.35 { 32 } else { 16 };
 
     if pane_snap.loc == Location::ThisPc {
-        layout.content_view_h = (pane_bottom - content_top).max(1.0) as i32;
-        r.push_clip(RectF::new(pane_left, content_top, (pane_rect.w - pxf(8.0, scale)).max(1.0), (pane_bottom - content_top).max(1.0)));
+        let view_h = (pane_bottom - content_top).max(1.0);
         let pad_x = pxf(18.0, scale);
-        let mut cy = content_top + pxf(14.0, scale);
-        r.draw_text(
-            "Devices and drives",
-            RectF::new(pane_left + pad_x, cy, (pane_right - pane_left - pad_x).max(40.0), pxf(24.0, scale)),
-            pxf(14.0, scale),
-            FontKind::SemiBold,
-            Align::Left,
-            col_text,
-            false,
-        );
-        cy += pxf(32.0, scale);
+        let pad_y = pxf(14.0, scale);
+        let title_h = pxf(32.0, scale);
+        let section_gap = pxf(24.0, scale);
+        let left = pane_left + pad_x;
+        let avail = (pane_right - left).max(1.0);
+        let card_w = pxf(248.0, scale).min((avail - pad_x).max(160.0));
+        let drives = CardGrid::new(avail, card_w, pxf(76.0, scale), pxf(12.0, scale));
+        let quick = CardGrid::new(avail, pxf(156.0, scale), pxf(44.0, scale), pxf(10.0, scale));
+        let downloads = CardGrid::new(avail, card_w, pxf(52.0, scale), pxf(12.0, scale));
 
-        let card_w = pxf(248.0, scale).min((pane_right - pane_left - pad_x * 2.0).max(160.0));
-        let card_h = pxf(76.0, scale);
-        let gap = pxf(12.0, scale);
-        let mut cx_card = pane_left + pad_x;
-        for (i, drv) in snap.drives.iter().enumerate() {
-            if cx_card + card_w > pane_right && cx_card > pane_left + pad_x {
-                cx_card = pane_left + pad_x;
-                cy += card_h + gap;
-            }
-            let crc = RectF::new(cx_card, cy, card_w, card_h);
-            let hb_idx = new_hitboxes.len();
-            let is_drop = snap.drop_hover == Some(hb_idx);
-            let is_hov = snap.prev_hover == Some(hb_idx);
-            let (top_c, bot_c, r_top) = if is_drop {
+        // Section tops, measured from the top of the page.
+        let drives_y = pad_y;
+        let quick_y = drives_y + title_h + drives.height(snap.drives.len()) + section_gap;
+        let quick_end = quick_y + title_h + quick.height(snap.quick_dirs.len());
+        let downloads_y = quick_end + section_gap;
+        let page_end = if snap.downloads.is_empty() {
+            quick_end
+        } else {
+            downloads_y + title_h + downloads.height(snap.downloads.len())
+        };
+        layout.content_view_h = view_h as i32;
+        layout.content_total_h = (page_end + pad_y).ceil() as i32;
+        let max_scroll = (layout.content_total_h - layout.content_view_h).max(0);
+        clamped_scroll = clamped_scroll.clamp(0, max_scroll);
+        let page_top = content_top - clamped_scroll as f32;
+
+        // Where a card is on screen, and the part of it that can be clicked. None when scrolled out.
+        let place = |grid: &CardGrid, section_y: f32, i: usize| -> Option<(RectF, RectF)> {
+            let (dx, dy) = grid.offset(i);
+            let rc = RectF::new(left + dx, page_top + section_y + title_h + dy, grid.card_w, grid.card_h);
+            let top = rc.y.max(content_top);
+            let bottom = (rc.y + rc.h).min(pane_bottom);
+            (bottom > top).then(|| (rc, RectF::new(rc.x, top, rc.w, bottom - top)))
+        };
+        let is_selected = |path: &str, is_file: bool| {
+            snap.selected_card
+                .as_ref()
+                .is_some_and(|c| c.pane == pane_idx && c.is_file == is_file && c.path == path)
+        };
+        let draw_card = |r: &mut D2dRenderer, rc: RectF, radius: f32, hb_idx: usize, selected: bool| {
+            let (top_c, bot_c, r_top) = if snap.drop_hover == Some(hb_idx) {
                 (col_drop_fill, col_selected_bot, col_accent)
-            } else if is_hov {
+            } else if selected {
+                (col_selected_top, col_selected_bot, col_accent)
+            } else if snap.prev_hover == Some(hb_idx) {
                 (col_hover, col_card_bot, col_rim_top)
             } else {
                 (col_card_top, col_card_bot, col_rim_top)
             };
-            r.draw_liquid_glass_panel(
-                crc,
-                pxf(12.0, scale),
-                top_c,
-                bot_c,
-                col_sheen_top,
-                r_top,
-                col_rim_mid,
-                col_rim_bot,
+            r.draw_liquid_glass_panel(rc, radius, top_c, bot_c, col_sheen_top, r_top, col_rim_mid, col_rim_bot);
+        };
+        let draw_title = |r: &mut D2dRenderer, title: &str, section_y: f32| {
+            r.draw_text(
+                title,
+                RectF::new(left, page_top + section_y, avail.max(40.0), pxf(24.0, scale)),
+                pxf(14.0, scale),
+                FontKind::SemiBold,
+                Align::Left,
+                col_text,
+                false,
             );
+        };
+
+        r.push_clip(RectF::new(pane_left, content_top, (pane_rect.w - pxf(8.0, scale)).max(1.0), view_h));
+        draw_title(r, "Devices and drives", drives_y);
+        for (i, drv) in snap.drives.iter().enumerate() {
+            let Some((crc, hit_rc)) = place(&drives, drives_y, i) else {
+                continue;
+            };
+            draw_card(r, crc, pxf(12.0, scale), new_hitboxes.len(), is_selected(&drv.root, false));
             new_hitboxes.push(HitRect {
-                rect: crc.to_rect(),
+                rect: hit_rc.to_rect(),
                 action: HitAction::DriveCard(pane_idx, i),
             });
 
@@ -5677,7 +5780,7 @@ fn paint_pane(
             draw_icon_d2d(
                 r,
                 snap.icons.get_or_queue_drive(&drv.root, 32),
-                RectF::new(crc.x + pxf(14.0, scale), crc.y + (card_h - i34) * 0.5, i34, i34),
+                RectF::new(crc.x + pxf(14.0, scale), crc.y + (crc.h - i34) * 0.5, i34, i34),
             );
             let tx_left = crc.x + pxf(58.0, scale);
             r.draw_text(
@@ -5720,53 +5823,22 @@ fn paint_pane(
                 col_muted,
                 true,
             );
-            cx_card += card_w + gap;
         }
 
-        cy += card_h + pxf(28.0, scale);
-        r.draw_text(
-            "Quick access",
-            RectF::new(pane_left + pad_x, cy, (pane_right - pane_left - pad_x).max(40.0), pxf(24.0, scale)),
-            pxf(14.0, scale),
-            FontKind::SemiBold,
-            Align::Left,
-            col_text,
-            false,
-        );
-        cy += pxf(30.0, scale);
-        cx_card = pane_left + pad_x;
-        let q_w = pxf(156.0, scale);
-        let q_h = pxf(44.0, scale);
+        draw_title(r, "Quick access", quick_y);
         for (i, (qname, qpath)) in snap.quick_dirs.iter().enumerate() {
-            if cx_card + q_w > pane_right && cx_card > pane_left + pad_x {
-                cx_card = pane_left + pad_x;
-                cy += q_h + pxf(10.0, scale);
-            }
-            let qrc = RectF::new(cx_card, cy, q_w, q_h);
-            let hb_idx = new_hitboxes.len();
-            let is_drop = snap.drop_hover == Some(hb_idx);
-            let is_hov = snap.prev_hover == Some(hb_idx);
-            let (top_c, bot_c, r_top) = if is_drop {
-                (col_drop_fill, col_selected_bot, col_accent)
-            } else if is_hov {
-                (col_hover, col_card_bot, col_rim_top)
-            } else {
-                (col_card_top, col_card_bot, col_rim_top)
+            let Some((qrc, hit_rc)) = place(&quick, quick_y, i) else {
+                continue;
             };
-            r.draw_liquid_glass_panel(
-                qrc,
-                pxf(10.0, scale),
-                top_c,
-                bot_c,
-                col_sheen_top,
-                r_top,
-                col_rim_mid,
-                col_rim_bot,
-            );
+            draw_card(r, qrc, pxf(10.0, scale), new_hitboxes.len(), is_selected(qpath, false));
+            new_hitboxes.push(HitRect {
+                rect: hit_rc.to_rect(),
+                action: HitAction::QuickCard(pane_idx, i),
+            });
             draw_icon_d2d(
                 r,
                 snap.icons.get_or_queue_path(qpath, 18),
-                RectF::new(qrc.x + pxf(12.0, scale), qrc.y + (q_h - icon18) * 0.5, icon18, icon18),
+                RectF::new(qrc.x + pxf(12.0, scale), qrc.y + (qrc.h - icon18) * 0.5, icon18, icon18),
             );
             r.draw_text(
                 qname,
@@ -5777,13 +5849,74 @@ fn paint_pane(
                 col_text,
                 true,
             );
+        }
+
+        if !snap.downloads.is_empty() {
+            draw_title(r, "Recently downloaded", downloads_y);
+        }
+        let tz_offset = local_utc_offset_secs();
+        for (i, file) in snap.downloads.iter().enumerate() {
+            let Some((frc, hit_rc)) = place(&downloads, downloads_y, i) else {
+                continue;
+            };
+            draw_card(r, frc, pxf(10.0, scale), new_hitboxes.len(), is_selected(&file.path, true));
             new_hitboxes.push(HitRect {
-                rect: qrc.to_rect(),
-                action: HitAction::QuickCard(pane_idx, i),
+                rect: hit_rc.to_rect(),
+                action: HitAction::DownloadCard(pane_idx, i),
             });
-            cx_card += q_w + pxf(10.0, scale);
+            let icon = pxf(28.0, scale);
+            draw_icon_d2d(
+                r,
+                snap.icons.get_or_queue_path(&file.path, 32),
+                RectF::new(frc.x + pxf(12.0, scale), frc.y + (frc.h - icon) * 0.5, icon, icon),
+            );
+            let tx_left = frc.x + pxf(50.0, scale);
+            let tx_w = frc.w - pxf(60.0, scale);
+            r.draw_text(
+                &file.name,
+                RectF::new(tx_left, frc.y + pxf(7.0, scale), tx_w, pxf(20.0, scale)),
+                pxf(12.5, scale),
+                FontKind::Medium,
+                Align::Left,
+                col_text,
+                true,
+            );
+            r.draw_text(
+                &format!(
+                    "{}  ·  {}",
+                    format_unix_timestamp(file.added_secs + tz_offset),
+                    format_size(file.size)
+                ),
+                RectF::new(tx_left, frc.y + pxf(27.0, scale), tx_w, pxf(18.0, scale)),
+                pxf(11.0, scale),
+                FontKind::Regular,
+                Align::Left,
+                col_muted,
+                true,
+            );
         }
         r.pop_clip();
+
+        if max_scroll > 0 {
+            let track = RectF::new(
+                pane_rect.x + pane_rect.w - pxf(SCROLLBAR_W, scale) - pxf(4.0, scale),
+                content_top + pxf(4.0, scale),
+                pxf(SCROLLBAR_W, scale),
+                view_h - pxf(8.0, scale),
+            );
+            layout.scroll_track_rect = track.to_rect();
+            new_hitboxes.push(HitRect {
+                rect: layout.scroll_track_rect,
+                action: HitAction::ScrollbarTrack(pane_idx),
+            });
+            let thumb_h = ((view_h / layout.content_total_h as f32) * track.h).max(pxf(30.0, scale));
+            let thumb_top = track.y + (track.h - thumb_h) * (clamped_scroll as f32 / max_scroll as f32);
+            r.fill_rounded_rect(
+                RectF::new(track.x + pxf(2.5, scale), thumb_top, pxf(5.0, scale), thumb_h),
+                2.5,
+                col_scrollbar,
+            );
+        }
     } else if pane_snap.view_mode == ViewMode::Details {
         let col_w = (pane_right - pane_left).max(180.0);
         let compact = col_w < pxf(460.0, scale);
@@ -5903,7 +6036,7 @@ fn paint_pane(
                 match &pane_snap.display_rows[vis_idx] {
                     DisplayRow::GroupHeader { key, label, collapsed, .. } => {
                         if snap.prev_hover == Some(hb_idx) {
-                            r.fill_rounded_rect(rrc, pxf(8.0, scale), col_hover);
+                            r.fill_rounded_rect(rrc, pxf(5.0, scale), col_hover);
                         }
                         let chev = if *collapsed { "\u{E76C}" } else { "\u{E70D}" };
                         r.draw_text(
@@ -5951,7 +6084,7 @@ fn paint_pane(
                         if is_drop {
                             r.draw_liquid_glass_panel(
                                 rrc,
-                                pxf(8.0, scale),
+                                pxf(5.0, scale),
                                 col_drop_fill,
                                 col_selected_bot,
                                 col_sheen_top,
@@ -5962,7 +6095,7 @@ fn paint_pane(
                         } else if is_sel {
                             r.draw_liquid_glass_panel(
                                 rrc,
-                                pxf(8.0, scale),
+                                pxf(5.0, scale),
                                 col_selected_top,
                                 col_selected_bot,
                                 col_sheen_top,
@@ -5972,13 +6105,13 @@ fn paint_pane(
                             );
                             if is_active_pane {
                                 r.fill_rounded_rect(
-                                    RectF::new(rrc.x + pxf(3.0, scale), rrc.y + pxf(6.0, scale), pxf(3.0, scale), rrc.h - pxf(12.0, scale)),
+                                    RectF::new(rrc.x + pxf(3.0, scale), rrc.y + pxf(4.0, scale), pxf(3.0, scale), rrc.h - pxf(8.0, scale)),
                                     1.5,
                                     col_accent,
                                 );
                             }
                         } else if snap.prev_hover == Some(hb_idx) {
-                            r.fill_rounded_rect(rrc, pxf(8.0, scale), col_hover);
+                            r.fill_rounded_rect(rrc, pxf(5.0, scale), col_hover);
                         }
 
                         draw_icon_d2d(
@@ -6099,6 +6232,7 @@ fn paint_pane(
         }
     } else if pane_snap.view_mode == ViewMode::List || pane_snap.view_mode == ViewMode::Content {
         let is_content = pane_snap.view_mode == ViewMode::Content;
+        let row_radius = pxf(if is_content { 8.0 } else { 5.0 }, scale);
         let mode_row_h = px(
             (pane_snap.view_mode.row_height_base() * snap.zoom_scale).round() as i32,
             scale,
@@ -6172,7 +6306,7 @@ fn paint_pane(
                         ..
                     } => {
                         if snap.prev_hover == Some(hb_idx) {
-                            r.fill_rounded_rect(rrc, pxf(8.0, scale), col_hover);
+                            r.fill_rounded_rect(rrc, row_radius, col_hover);
                         }
                         let chev = if *collapsed { "\u{E76C}" } else { "\u{E70D}" };
                         r.draw_text(
@@ -6225,7 +6359,7 @@ fn paint_pane(
                         if is_drop {
                             r.draw_liquid_glass_panel(
                                 rrc,
-                                pxf(8.0, scale),
+                                row_radius,
                                 col_drop_fill,
                                 col_selected_bot,
                                 col_sheen_top,
@@ -6236,7 +6370,7 @@ fn paint_pane(
                         } else if is_sel {
                             r.draw_liquid_glass_panel(
                                 rrc,
-                                pxf(8.0, scale),
+                                row_radius,
                                 col_selected_top,
                                 col_selected_bot,
                                 col_sheen_top,
@@ -6248,16 +6382,16 @@ fn paint_pane(
                                 r.fill_rounded_rect(
                                     RectF::new(
                                         rrc.x + pxf(3.0, scale),
-                                        rrc.y + pxf(6.0, scale),
+                                        rrc.y + pxf(4.0, scale),
                                         pxf(3.0, scale),
-                                        rrc.h - pxf(12.0, scale),
+                                        rrc.h - pxf(8.0, scale),
                                     ),
                                     1.5,
                                     col_accent,
                                 );
                             }
                         } else if snap.prev_hover == Some(hb_idx) {
-                            r.fill_rounded_rect(rrc, pxf(8.0, scale), col_hover);
+                            r.fill_rounded_rect(rrc, row_radius, col_hover);
                         }
 
                         if is_content {
@@ -7401,6 +7535,8 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             drives: state.drives.clone(),
             quick_dirs: state.quick_dirs.clone(),
             frequent_dirs: unpinned_frequent(&state.quick_dirs, &state.frequent_dirs),
+            downloads: state.downloads.clone(),
+            selected_card: state.selected_card.clone(),
             wsl_distros: state.wsl_distros.clone(),
             sidebar_dragging_idx: state.sidebar_dragging_idx,
             sidebar_drag_insert_idx: state.sidebar_drag_insert_idx,
