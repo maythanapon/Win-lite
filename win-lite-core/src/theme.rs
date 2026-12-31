@@ -18,13 +18,13 @@ pub const SQUIRCLE_N4: [(f32, f32); 13] = [
     (1.00000, 0.00000),
 ];
 
-pub const WINLITE_THEME_BROADCAST_MSG: &str = "WinLiteThemeChanged";
-pub const WINLITE_CONFIG_BROADCAST_MSG: &str = "WinLiteConfigChanged";
+pub const WINLITE_THEME_BROADCAST_MSG: &str = "MyExplorerThemeChanged";
+pub const WINLITE_CONFIG_BROADCAST_MSG: &str = "MyExplorerConfigChanged";
 
 pub fn shared_theme_file_path() -> Option<std::path::PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
-        .map(|base| base.join("WinLite").join("theme.json"))
+        .map(|base| base.join("MyExplorer").join("theme.json"))
 }
 
 pub fn load_shared_theme_from_path(path: &std::path::Path) -> Option<ThemePreset> {
@@ -148,7 +148,7 @@ static CUSTOM_THEME_CACHE: parking_lot::Mutex<Option<CustomThemeConfig>> =
 pub fn custom_theme_file_path() -> Option<std::path::PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
-        .map(|base| base.join("WinLite").join("custom_theme.json"))
+        .map(|base| base.join("MyExplorer").join("custom_theme.json"))
 }
 
 fn parse_hex_rgb_value(s: &str) -> Option<u32> {

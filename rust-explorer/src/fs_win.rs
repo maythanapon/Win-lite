@@ -16,7 +16,7 @@ use rust_explorer::undo::win::{
 use rust_explorer::undo::UndoRecord;
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::ffi::{c_void, OsStr};
+use std::ffi::OsStr;
 use std::fs;
 use std::mem::{size_of, transmute, zeroed};
 use std::os::windows::fs::MetadataExt;
@@ -42,7 +42,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData, COPYDATASTRUCT,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -64,9 +64,9 @@ use windows::Win32::UI::Shell::{
     SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, DestroyIcon, FindWindowW, GetIconInfo, LoadIconW, LoadImageW,
-    PostMessageW, SendMessageW, ASFW_ANY, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTCOLOR, SW_SHOWNORMAL, WM_APP, WM_COPYDATA,
+    DestroyIcon, GetIconInfo, LoadIconW, LoadImageW,
+    PostMessageW, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, SW_SHOWNORMAL, WM_APP,
 };
 
 const CF_UNICODETEXT_ID: u32 = 13;
@@ -1168,81 +1168,6 @@ pub fn open_terminal(hwnd: HWND, dir: &str) {
     } else {
         let args = format_ps_set_location_arg(dir);
         shell_open(hwnd, "powershell.exe", Some(&args));
-    }
-}
-
-pub fn open_quicksearch_scoped_async(sender_hwnd: HWND, dir: Option<String>) {
-    unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-    }
-    let sender_raw = sender_hwnd.0 as isize;
-    std::thread::spawn(move || {
-        open_quicksearch_scoped(HWND(sender_raw as *mut _), dir.as_deref());
-    });
-}
-
-pub fn open_quicksearch_scoped(hwnd: HWND, dir: Option<&str>) {
-    const QS_WINDOW_CLASS: &str = "QuickSearchPopupClass";
-    const COPYDATA_SHOW_DIR: usize = 0x5153_0001;
-    const COPYDATA_SHOW_SPOTLIGHT: usize = 0x5153_0002;
-
-    let class_w = to_wide(QS_WINDOW_CLASS);
-    if let Ok(existing) = unsafe { FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null()) } {
-        if !existing.0.is_null() {
-            let sent_ok = if let Some(d) = dir.filter(|s| !s.trim().is_empty()) {
-                let bytes = d.as_bytes();
-                let cds = COPYDATASTRUCT {
-                    dwData: COPYDATA_SHOW_DIR,
-                    cbData: bytes.len() as u32,
-                    lpData: bytes.as_ptr() as *mut c_void,
-                };
-                unsafe {
-                    SendMessageW(
-                        existing,
-                        WM_COPYDATA,
-                        WPARAM(hwnd.0 as usize),
-                        LPARAM(&cds as *const _ as isize),
-                    )
-                    .0 != 0
-                }
-            } else {
-                let cds = COPYDATASTRUCT {
-                    dwData: COPYDATA_SHOW_SPOTLIGHT,
-                    cbData: 0,
-                    lpData: std::ptr::null_mut(),
-                };
-                unsafe {
-                    SendMessageW(
-                        existing,
-                        WM_COPYDATA,
-                        WPARAM(hwnd.0 as usize),
-                        LPARAM(&cds as *const _ as isize),
-                    )
-                    .0 != 0
-                }
-            };
-            if sent_ok {
-                return;
-            }
-        }
-    }
-
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("quicksearch.exe")))
-        .filter(|p| p.is_file());
-    let qs_path = sibling.unwrap_or_else(|| {
-        std::env::var("LOCALAPPDATA")
-            .map(|d| PathBuf::from(d).join("WinLite").join("bin").join("quicksearch.exe"))
-            .unwrap_or_else(|_| PathBuf::from("quicksearch.exe"))
-    });
-    if qs_path.is_file() {
-        let args = match dir.filter(|s| !s.trim().is_empty()) {
-            Some(d) => format!("--dir \"{d}\""),
-            None => "--spotlight".to_string(),
-        };
-        let qs_str = qs_path.to_string_lossy().to_string();
-        shell_open(hwnd, &qs_str, Some(&args));
     }
 }
 

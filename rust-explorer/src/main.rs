@@ -15,7 +15,7 @@ mod vectors;
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let dir = std::path::PathBuf::from(local).join("rust-explorer");
+            let dir = std::path::PathBuf::from(local).join("MyExplorer");
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(dir.join("last_panic.log"), format!("{info}\n"));
         }
@@ -51,7 +51,7 @@ fn main() {
         let (ws_mb, priv_mb) = fs_win::get_memory_usage_mb();
 
         let report = format!(
-            "RustExplorer self-test OK\n\
+            "MyExplorer self-test OK\n\
              Drives detected: {}\n\
              Sample dir entries: {}\n\
              Enum + read + sort time: {:.2} ms\n\
@@ -107,7 +107,7 @@ fn main() {
     }
 
     if !new_window {
-        let mutex_name = fs_win::to_wide("Local\\RustExplorerSingleInstanceMutex");
+        let mutex_name = fs_win::to_wide("Local\\MyExplorerSingleInstanceMutex");
         let _mutex = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) };
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             let class_w = fs_win::to_wide(ui::WINDOW_CLASS_NAME);
@@ -142,12 +142,12 @@ fn main() {
     }
 
     if let Err(err) = ui::run_explorer(initial_dir, select_file) {
-        eprintln!("RustExplorer error: {err}");
+        eprintln!("MyExplorer error: {err}");
         std::process::exit(1);
     }
 }
 
 #[cfg(not(windows))]
 fn main() {
-    println!("rust-explorer binary targets Windows (x86_64 / i686 / aarch64). Run `cargo test --lib` on Linux.");
+    println!("my-explorer binary targets Windows (x86_64 / i686 / aarch64). Run `cargo test --lib` on Linux.");
 }

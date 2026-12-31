@@ -2,11 +2,7 @@
 resolver = "2"
 members = [
     "win-lite-core",
-    "quicksearch",
     "rust-explorer",
-    "rust-taskbar",
-    "win-lite-settings",
-    "win-lite-installer",
 ]
 
 [profile.release]

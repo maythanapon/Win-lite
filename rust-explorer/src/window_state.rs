@@ -158,7 +158,7 @@ impl WindowState {
 pub fn window_state_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|base| base.join("RustExplorer").join("window.json"))
+        .map(|base| base.join("MyExplorer").join("window.json"))
 }
 
 pub fn load_from_path(path: &Path) -> Option<WindowState> {

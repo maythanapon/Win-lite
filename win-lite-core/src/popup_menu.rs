@@ -346,7 +346,7 @@ mod imp {
         WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
-    const MENU_CLASS: &str = "WinLitePopupMenuClass";
+    const MENU_CLASS: &str = "MyExplorerPopupMenuClass";
     const WM_MOUSELEAVE: u32 = 0x02A3;
     const OUTER_PAD: f32 = 6.0;
     const ROW_H: f32 = 34.0;

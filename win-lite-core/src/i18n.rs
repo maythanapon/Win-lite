@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const WINLITE_LANG_BROADCAST_MSG: &str = "WinLiteLanguageChanged";
+pub const WINLITE_LANG_BROADCAST_MSG: &str = "MyExplorerLanguageChanged";
 
 const LOCALE_EN: &str = include_str!("../locales/en.json");
 const LOCALE_IT: &str = include_str!("../locales/it.json");
@@ -296,13 +296,13 @@ pub fn parse_flat_json(raw: &str) -> HashMap<String, String> {
 pub fn language_file_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|base| base.join("WinLite").join("language.json"))
+        .map(|base| base.join("MyExplorer").join("language.json"))
 }
 
 pub fn locales_dir_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|base| base.join("WinLite").join("locales"))
+        .map(|base| base.join("MyExplorer").join("locales"))
 }
 
 fn exe_locales_dir_path() -> Option<PathBuf> {

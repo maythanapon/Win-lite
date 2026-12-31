@@ -2,7 +2,14 @@
 name = "rust-explorer"
 version = "0.1.0"
 edition = "2021"
-description = "Lightweight Windows 11-styled File Explorer written in Rust (Win32 + GDI + DWM)"
+description = "My Explorer: a lightweight, standalone file explorer for Windows"
+
+[[bin]]
+name = "my-explorer"
+path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3"
 
 [dependencies]
 win-lite-core = { path = "../win-lite-core" }

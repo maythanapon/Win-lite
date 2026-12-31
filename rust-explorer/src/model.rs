@@ -595,7 +595,7 @@ impl SessionData {
 pub fn session_file_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|base| base.join("RustExplorer").join("session.json"))
+        .map(|base| base.join("MyExplorer").join("session.json"))
 }
 
 pub fn save_session_to_path(path: &std::path::Path, session: &SessionData) -> Result<(), String> {
@@ -1065,7 +1065,7 @@ pub fn rename_quick_access(
 pub fn quick_access_file_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|base| base.join("RustExplorer").join("quick_access.json"))
+        .map(|base| base.join("MyExplorer").join("quick_access.json"))
 }
 
 pub fn quick_access_to_json(items: &[(String, String)]) -> String {
@@ -1148,7 +1148,7 @@ pub fn save_quick_access(items: &[(String, String)]) {
 pub fn locked_views_file_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|base| base.join("RustExplorer").join("locked_views.json"))
+        .map(|base| base.join("MyExplorer").join("locked_views.json"))
 }
 
 pub fn locked_views_to_json(map: &std::collections::HashMap<String, ViewMode>) -> String {

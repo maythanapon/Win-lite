@@ -4,7 +4,7 @@ use crate::fs_win::{
     clipboard_get_files, clipboard_has_files, clipboard_set_files, copy_text_to_clipboard,
     create_new_folder, delete_paths, drop_files, empty_recycle_bin, enumerate_drives,
     enumerate_wsl_distros, get_memory_usage_mb, init_ole, load_embedded_icon,
-    local_utc_offset_secs, open_properties_async, open_quicksearch_scoped_async,
+    local_utc_offset_secs, open_properties_async,
     open_terminal_async, paste_files, quick_access_dirs, read_dir_entries,
     read_text_from_clipboard, register_drop_target, rename_entry, shell_open_async,
     start_drag_drop, to_wide, trim_working_set, uninit_ole, unregister_drop_target,
@@ -180,7 +180,7 @@ fn gesture_api() -> &'static GestureApi {
     })
 }
 
-pub const WINDOW_CLASS_NAME: &str = "RustExplorerWindowClass";
+pub const WINDOW_CLASS_NAME: &str = "MyExplorerWindowClass";
 pub const COPYDATA_OPEN_PATH: usize = 0x5245_0001;
 pub const COPYDATA_SELECT_PATH: usize = 0x5245_0002;
 
@@ -196,8 +196,6 @@ const SCROLLBAR_W: f32 = 10.0;
 const CMD_OPEN: usize = 2001;
 const CMD_OPEN_NEW_TAB: usize = 2002;
 const CMD_TERMINAL: usize = 2003;
-const CMD_QUICKSEARCH: usize = 2004;
-const CMD_WINLITE_SETTINGS: usize = 2029;
 const CMD_CUT: usize = 2005;
 const CMD_COPY: usize = 2006;
 const CMD_PASTE: usize = 2007;
@@ -246,9 +244,7 @@ const CMD_VIEW_SPLIT: usize = 2059;
 const CMD_VIEW_HIDDEN: usize = 2060;
 const CMD_MORE_SESSION: usize = 2061;
 const CMD_MORE_TERMINAL: usize = 2062;
-const CMD_MORE_QUICKSEARCH: usize = 2063;
 const CMD_MORE_THEMES: usize = 2064;
-const CMD_MORE_SETTINGS: usize = 2065;
 const CMD_RECYCLE_OPEN: usize = 2066;
 const CMD_RECYCLE_EMPTY: usize = 2067;
 const CMD_RECYCLE_OPEN_NEW_TAB: usize = 2068;
@@ -557,7 +553,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
 
     let hinst = unsafe { GetModuleHandleW(PCWSTR::null()).unwrap_or_default() };
     let class_w = to_wide(WINDOW_CLASS_NAME);
-    let title_w = to_wide("File Explorer");
+    let title_w = to_wide("My Explorer");
 
     let big_icon = load_embedded_icon(32);
     let small_icon = load_embedded_icon(16);
@@ -1524,10 +1520,18 @@ fn draw_inline_rename_box(
     }
 }
 
+fn toggle_theme_picker(state: &mut ExplorerState) {
+    state.theme_picker_open = !state.theme_picker_open;
+    state.theme_picker_scroll = 0;
+    if state.theme_picker_open {
+        state.preview.open = false;
+        state.preview.data = None;
+    }
+}
+
 enum DeferredTextAction {
     None,
     OpenFile(String),
-    ScopedQuickSearch(String),
     RenameItem(String, String),
 }
 
@@ -1576,8 +1580,6 @@ fn commit_text_edit(state: &mut ExplorerState) -> DeferredTextAction {
                 if let Some(file_to_open) = activate_selected_row(state, row) {
                     return DeferredTextAction::OpenFile(file_to_open);
                 }
-            } else if let Location::Dir(dir) = &state.tab().location {
-                return DeferredTextAction::ScopedQuickSearch(dir.clone());
             }
         }
         TextFocus::None => {}
@@ -2536,7 +2538,6 @@ unsafe extern "system" fn wnd_proc(
             let mut need_watcher_sync = false;
             let mut zoom_changed = false;
             let mut deferred_file: Option<String> = None;
-            let mut deferred_qs: Option<Option<String>> = None;
             let mut deferred_rename: Option<(String, String)> = None;
             let mut deferred_new_folder: Option<String> = None;
             let mut deferred_undo: Option<UndoRecord> = None;
@@ -2569,10 +2570,6 @@ unsafe extern "system" fn wnd_proc(
                                 let prev_loc = state.tab().location.clone();
                                 match commit_text_edit(state) {
                                     DeferredTextAction::OpenFile(f) => deferred_file = Some(f),
-                                    DeferredTextAction::ScopedQuickSearch(d) => {
-                                        let opt = if is_wsl_root(&d) { None } else { Some(d) };
-                                        deferred_qs = Some(opt);
-                                    }
                                     DeferredTextAction::RenameItem(old, new) => {
                                         deferred_rename = Some((old, new));
                                     }
@@ -3049,9 +3046,6 @@ unsafe extern "system" fn wnd_proc(
             if let Some(file) = deferred_file {
                 shell_open_async(file, None);
             }
-            if let Some(opt_dir) = deferred_qs {
-                open_quicksearch_scoped_async(hwnd, opt_dir);
-            }
             if destroy_win {
                 let _ = DestroyWindow(hwnd);
             } else {
@@ -3332,8 +3326,6 @@ unsafe extern "system" fn wnd_proc(
             let mut deferred_redo: Option<UndoRecord> = None;
             let deferred_preview: Option<(u64, FileEntry)> = None;
             let open_term_dir: Option<String> = None;
-            let open_qs_dir: Option<Option<String>> = None;
-            let mut open_settings_exe = false;
             let mut open_sort_menu: Option<(RECT, SortField, SortOrder, GroupBy)> = None;
             let mut open_view_menu: Option<(RECT, ViewMode, bool, bool, bool, bool)> = None;
             let mut open_more_menu: Option<(RECT, bool, bool, bool, bool)> = None;
@@ -3379,8 +3371,7 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(act) = action {
                         match act {
                             HitAction::SettingsToggle => {
-                                state.theme_picker_open = false;
-                                open_settings_exe = true;
+                                toggle_theme_picker(state);
                             }
                             HitAction::ThemeOverlayBackdrop => {
                                 state.theme_picker_open = false;
@@ -3808,28 +3799,6 @@ unsafe extern "system" fn wnd_proc(
             }
             if let Some(d) = open_term_dir {
                 open_terminal_async(d);
-            }
-            if let Some(opt_dir) = open_qs_dir {
-                open_quicksearch_scoped_async(hwnd, opt_dir);
-            }
-            if open_settings_exe {
-                let exe = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("win-lite-settings.exe")))
-                    .filter(|p| p.exists());
-                if let Some(path) = exe {
-                    shell_open_async(path.to_string_lossy().into_owned(), None);
-                } else {
-                    let mut guard = STATE.lock();
-                    if let Some(state) = guard.as_mut() {
-                        state.theme_picker_open = !state.theme_picker_open;
-                        state.theme_picker_scroll = 0;
-                        if state.theme_picker_open {
-                            state.preview.open = false;
-                            state.preview.data = None;
-                        }
-                    }
-                }
             }
             if do_empty_recycle_bin {
                 spawn_empty_recycle_bin(hwnd);
@@ -4439,8 +4408,6 @@ unsafe extern "system" fn wnd_proc(
             let mut do_restore_selected: Option<Vec<String>> = None;
             let mut do_restore_all = false;
             let mut open_term_dir: Option<String> = None;
-            let mut open_qs_dir: Option<Option<String>> = None;
-            let mut open_settings_exe = false;
             let mut open_prop_path: Option<String> = None;
             let mut copy_path_str: Option<String> = None;
             let mut clip_copy: Option<(Vec<String>, bool)> = None;
@@ -4484,21 +4451,6 @@ unsafe extern "system" fn wnd_proc(
                                     Location::Dir(d) => Some(d.clone()),
                                     Location::ThisPc | Location::RecycleBin => None,
                                 });
-                        }
-                        CMD_QUICKSEARCH => {
-                            open_qs_dir = Some(
-                                selected_entries(state.tab())
-                                    .into_iter()
-                                    .find(|e| e.is_dir && !is_wsl_root(&e.path))
-                                    .map(|e| e.path.clone())
-                                    .or_else(|| match &state.tab().location {
-                                        Location::Dir(d) if !is_wsl_root(d) => Some(d.clone()),
-                                        _ => None,
-                                    }),
-                            );
-                        }
-                        CMD_WINLITE_SETTINGS => {
-                            open_settings_exe = true;
                         }
                         CMD_CUT => {
                             let p = collect_selected_paths(state);
@@ -4718,23 +4670,7 @@ unsafe extern "system" fn wnd_proc(
                                 Location::ThisPc | Location::RecycleBin => "C:\\".to_string(),
                             });
                         }
-                        CMD_MORE_QUICKSEARCH => {
-                            open_qs_dir = Some(match &state.tab().location {
-                                Location::Dir(d) if !is_wsl_root(d) => Some(d.clone()),
-                                _ => None,
-                            });
-                        }
-                        CMD_MORE_THEMES => {
-                            state.theme_picker_open = !state.theme_picker_open;
-                            state.theme_picker_scroll = 0;
-                            if state.theme_picker_open {
-                                state.preview.open = false;
-                                state.preview.data = None;
-                            }
-                        }
-                        CMD_MORE_SETTINGS => {
-                            open_settings_exe = true;
-                        }
+                        CMD_MORE_THEMES => toggle_theme_picker(state),
                         CMD_RECYCLE_OPEN => {
                             navigate_active_tab(state, Location::RecycleBin);
                             need_watcher_sync = true;
@@ -4942,28 +4878,6 @@ unsafe extern "system" fn wnd_proc(
             }
             if let Some(d) = open_term_dir {
                 open_terminal_async(d);
-            }
-            if let Some(opt_dir) = open_qs_dir {
-                open_quicksearch_scoped_async(hwnd, opt_dir);
-            }
-            if open_settings_exe {
-                let exe = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("win-lite-settings.exe")))
-                    .filter(|p| p.exists());
-                if let Some(path) = exe {
-                    shell_open_async(path.to_string_lossy().into_owned(), None);
-                } else {
-                    let mut guard = STATE.lock();
-                    if let Some(state) = guard.as_mut() {
-                        state.theme_picker_open = !state.theme_picker_open;
-                        state.theme_picker_scroll = 0;
-                        if state.theme_picker_open {
-                            state.preview.open = false;
-                            state.preview.data = None;
-                        }
-                    }
-                }
             }
             if let Some(p) = open_prop_path {
                 open_properties_async(hwnd, p);
@@ -5336,22 +5250,12 @@ unsafe fn show_more_menu(
             &win_lite_core::i18n::tr("exp.open_terminal", "Open Terminal"),
         )
         .with_glyph("\u{E756}"),
-        MenuItem::action(
-            CMD_MORE_QUICKSEARCH,
-            &win_lite_core::i18n::tr("exp.quicksearch", "QuickSearch"),
-        )
-        .with_glyph("\u{E721}"),
         MenuItem::separator(),
         MenuItem::action(
             CMD_MORE_THEMES,
             &win_lite_core::i18n::tr("exp.themes", "Themes"),
         )
         .with_glyph("\u{E790}"),
-        MenuItem::action(
-            CMD_MORE_SETTINGS,
-            &win_lite_core::i18n::tr("tb.settings", "Win-Lite Settings"),
-        )
-        .with_glyph("\u{E713}"),
     ];
     show_explorer_menu(hwnd, pt, MenuAlign::TopRight, &items);
 }
@@ -5520,10 +5424,9 @@ unsafe fn show_context_menu(
         items.push(MenuItem::action(CMD_PASTE, "Paste").with_glyph("\u{E77F}").with_shortcut("Ctrl+V"));
         items.push(MenuItem::action(CMD_REFRESH, "Refresh").with_glyph("\u{E72C}").with_shortcut("F5"));
         items.push(MenuItem::separator());
-        items.push(MenuItem::action(CMD_QUICKSEARCH, "QuickSearch here").with_glyph("\u{E721}"));
         items.push(MenuItem::action(CMD_TERMINAL, "Open Terminal").with_glyph("\u{E756}"));
         items.push(MenuItem::separator());
-        items.push(MenuItem::action(CMD_WINLITE_SETTINGS, &win_lite_core::i18n::tr("tb.settings", "Win-Lite Settings")).with_glyph("\u{E713}"));
+        items.push(MenuItem::action(CMD_MORE_THEMES, &win_lite_core::i18n::tr("exp.themes", "Themes")).with_glyph("\u{E790}"));
         items.push(MenuItem::action(CMD_MORE_OPTIONS, "More options").with_glyph("\u{E712}"));
     }
 
