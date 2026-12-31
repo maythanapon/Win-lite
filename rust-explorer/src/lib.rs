@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod frequent;
 pub mod gesture;
 pub mod model;
 pub mod nav;

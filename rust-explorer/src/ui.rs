@@ -15,6 +15,8 @@ use crate::shell_menu;
 use parking_lot::Mutex;
 use rust_explorer::archive::win::{compress_paths, extract_archive};
 use rust_explorer::archive::{archive_stem, is_supported_archive, ArchiveFormat};
+use rust_explorer::frequent::unpinned_frequent;
+use rust_explorer::frequent::win::{spawn_frequent_load, WM_EXPLORER_FREQUENT_READY};
 use rust_explorer::gesture::{
     step_zoom, GestureAction, GestureTracker, NavAction, WheelAction,
 };
@@ -231,6 +233,7 @@ const CMD_SB_MOVE_DOWN: usize = 2043;
 const CMD_SB_RENAME: usize = 2044;
 const CMD_SB_UNPIN: usize = 2045;
 const CMD_SB_PIN_CURRENT: usize = 2046;
+const CMD_SB_PIN_ITEM: usize = 2047;
 const CMD_SB_RESET_DEFAULTS: usize = 2048;
 const CMD_VIEW_EXTRA_LARGE: usize = 2050;
 const CMD_VIEW_LARGE: usize = 2051;
@@ -389,6 +392,8 @@ struct ExplorerState {
     panes: DualPaneState,
     drives: Vec<DriveInfo>,
     quick_dirs: Vec<(String, String)>,
+    /// As listed by Windows; `unpinned_frequent` picks the ones to show.
+    frequent_dirs: Vec<(String, String)>,
     wsl_distros: Vec<String>,
     folder_views: HashMap<String, (SortField, SortOrder, GroupBy)>,
     locked_folder_views: HashMap<String, ViewMode>,
@@ -689,6 +694,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
                 panes,
                 drives: enumerate_drives(),
                 quick_dirs: load_quick_access().unwrap_or_else(quick_access_dirs),
+                frequent_dirs: Vec::new(),
                 wsl_distros: enumerate_wsl_distros(),
                 folder_views: HashMap::new(),
                 locked_folder_views,
@@ -760,6 +766,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
         }
 
         sync_watcher();
+        spawn_frequent_load(hwnd);
         schedule_mem_trim(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
 
@@ -1749,8 +1756,9 @@ fn spawn_undo_action(hwnd: HWND, record: UndoRecord) {
     std::thread::spawn(move || {
         let h = HWND(hwnd_raw as *mut _);
         match execute_undo(h, &record) {
-            Ok((note, sel)) => {
-                post_op_done_full(h, note, sel, false, Vec::new(), vec![record], Vec::new())
+            Ok(r) => {
+                let left = r.left.into_iter().collect();
+                post_op_done_full(h, r.note, r.select, false, Vec::new(), vec![r.done], left)
             }
             Err(e) => post_op_done(h, e, None, false, Vec::new()),
         }
@@ -1762,8 +1770,9 @@ fn spawn_redo_action(hwnd: HWND, record: UndoRecord) {
     std::thread::spawn(move || {
         let h = HWND(hwnd_raw as *mut _);
         match execute_redo(h, &record) {
-            Ok((note, sel)) => {
-                post_op_done_full(h, note, sel, false, Vec::new(), Vec::new(), vec![record])
+            Ok(r) => {
+                let left = r.left.into_iter().collect();
+                post_op_done_full(h, r.note, r.select, false, Vec::new(), left, vec![r.done])
             }
             Err(e) => post_op_done(h, e, None, false, Vec::new()),
         }
@@ -2375,6 +2384,26 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                     }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_EXPLORER_FREQUENT_READY => {
+            let ptr = lparam.0 as *mut Vec<(String, String)>;
+            if !ptr.is_null() {
+                let folders = *Box::from_raw(ptr);
+                let changed = {
+                    let mut guard = STATE.lock();
+                    match guard.as_mut() {
+                        Some(state) if state.frequent_dirs != folders => {
+                            state.frequent_dirs = folders;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if changed {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -4369,12 +4398,17 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             if let Some((qidx, path_opt, qlen, can_pin_cur)) = sidebar_menu_info {
+                let can_pin_item = qidx.is_none()
+                    && STATE.lock().as_ref().is_some_and(|state| {
+                        state.frequent_dirs.iter().any(|(_, p)| Some(p) == path_opt.as_ref())
+                    });
                 show_sidebar_context_menu(
                     hwnd,
                     cursor_pt,
                     qidx,
                     path_opt.as_deref(),
                     qlen,
+                    can_pin_item,
                     can_pin_cur,
                 );
                 return LRESULT(0);
@@ -4797,6 +4831,16 @@ unsafe extern "system" fn wnd_proc(
                                 }
                             }
                         }
+                        CMD_SB_PIN_ITEM => {
+                            if let Some((None, Some(path))) = state.sidebar_ctx_target.clone() {
+                                if pin_quick_access(&mut state.quick_dirs, None, &path) {
+                                    save_quick_access(&state.quick_dirs);
+                                    let label = folder_display_name(&path);
+                                    state.status_note =
+                                        Some(format!("Pinned \"{label}\" to Quick Access"));
+                                }
+                            }
+                        }
                         CMD_SB_PIN_CURRENT => {
                             if let Location::Dir(dir) = state.tab().location.clone() {
                                 if !is_wsl_root(&dir)
@@ -5054,6 +5098,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) != 0 {
+                spawn_frequent_load(hwnd);
                 let _ = InvalidateRect(hwnd, None, false);
             } else {
                 schedule_mem_trim(hwnd);
@@ -5349,11 +5394,15 @@ unsafe fn show_sidebar_context_menu(
     quick_idx: Option<usize>,
     target_path: Option<&str>,
     quick_len: usize,
+    can_pin_item: bool,
     can_pin_current: bool,
 ) {
     let mut items = Vec::with_capacity(8);
     if target_path.is_some() {
         items.push(MenuItem::action(CMD_SB_OPEN_NEW_TAB, "Open in new tab").with_glyph("\u{E8A7}"));
+    }
+    if can_pin_item {
+        items.push(MenuItem::action(CMD_SB_PIN_ITEM, "Pin to Quick Access").with_glyph("\u{E718}"));
     }
     if let Some(idx) = quick_idx {
         if !items.is_empty() {
@@ -5521,6 +5570,7 @@ struct PaintSnapshot {
     rename_locked_ext: Option<String>,
     drives: Vec<DriveInfo>,
     quick_dirs: Vec<(String, String)>,
+    frequent_dirs: Vec<(String, String)>,
     wsl_distros: Vec<String>,
     sidebar_dragging_idx: Option<usize>,
     sidebar_drag_insert_idx: Option<usize>,
@@ -7431,6 +7481,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             rename_locked_ext: state.rename_locked_ext.clone(),
             drives: state.drives.clone(),
             quick_dirs: state.quick_dirs.clone(),
+            frequent_dirs: unpinned_frequent(&state.quick_dirs, &state.frequent_dirs),
             wsl_distros: state.wsl_distros.clone(),
             sidebar_dragging_idx: state.sidebar_dragging_idx,
             sidebar_drag_insert_idx: state.sidebar_drag_insert_idx,
@@ -8545,6 +8596,21 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                     );
                 }
             }
+        }
+
+        // Folders Windows lists as frequent, below the pinned ones
+        for (label, target) in &snap.frequent_dirs {
+            draw_sb_row(
+                r,
+                &mut new_hitboxes,
+                RectF::new(row_x, sy, row_w, sb_row_h),
+                label,
+                target,
+                snap.address_text.eq_ignore_ascii_case(target),
+                false,
+                HitAction::SidebarItem(target.clone()),
+            );
+            sy += sb_row_h + pxf(2.0, scale);
         }
 
         // 4d. Drives

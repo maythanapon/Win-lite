@@ -6,7 +6,7 @@
 
 use rust_explorer::transfer::{drop_files, paste_files, TransferReport};
 use rust_explorer::undo::win::{
-    com_delete_paths, enumerate_recycle_bin_entries, execute_redo, execute_undo, Conflict,
+    com_delete_paths, com_rename_item, enumerate_recycle_bin_entries, execute_redo, execute_undo, Conflict,
 };
 use rust_explorer::undo::UndoRecord;
 use std::fs;
@@ -372,4 +372,92 @@ fn a_locked_file_does_not_hide_what_was_copied() {
     assert_eq!(s.names("dst"), ["a.txt"]);
     assert_eq!(report.undo, [UndoRecord::copy(vec![s.path("dst/a.txt")])]);
     assert!(report.problem.is_some());
+}
+
+/// A folder whose files are too long for the Shell, and a way to reach them with `fs`.
+fn long_dir(s: &Sandbox, rel: &str) -> (String, PathBuf) {
+    let dir = s.path(&format!("{rel}/{}/{}", "d".repeat(100), "e".repeat(100)));
+    let extended = PathBuf::from(format!(r"\\?\{dir}"));
+    fs::create_dir_all(&extended).unwrap();
+    (dir, extended)
+}
+
+fn long_name(c: &str) -> String {
+    format!("{}.txt", c.repeat(60))
+}
+
+#[test]
+fn undoing_a_rename_does_not_overwrite_a_newer_file_on_a_long_path() {
+    let s = Sandbox::new("undo_rename_long");
+    let (dir, extended) = long_dir(&s, "src");
+    let (old, new) = (long_name("o"), long_name("n"));
+    fs::write(extended.join(&new), "renamed").unwrap();
+    fs::write(extended.join(&old), "newer").unwrap();
+    let record = UndoRecord::rename(format!(r"{dir}\{old}"), format!(r"{dir}\{new}"));
+    let result = execute_undo(no_window(), &record);
+    let kept = fs::read_to_string(extended.join(&old)).unwrap();
+    assert_eq!(kept, "newer");
+    assert_eq!(fs::read_to_string(extended.join(&new)).unwrap(), "renamed");
+    assert!(result.is_err());
+}
+
+#[test]
+fn redoing_a_new_folder_does_not_adopt_an_unrelated_one() {
+    let s = Sandbox::new("redo_folder");
+    s.write("src/f/mine.txt", "mine");
+    let result = execute_redo(no_window(), &UndoRecord::new_folder(s.path("src/f")));
+    assert!(result.is_err());
+}
+
+#[test]
+fn a_blocked_long_move_leaves_the_source_whole() {
+    let s = Sandbox::new("move_long_locked");
+    let (dir, extended) = long_dir(&s, "dst");
+    let name = "f".repeat(60);
+    s.write(&format!("src/{name}/a.txt"), "a");
+    let b = s.write(&format!("src/{name}/b.txt"), "b");
+    // Readable by others, but not movable.
+    let _open = fs::OpenOptions::new().read(true).share_mode(1).open(&b).unwrap();
+    let result = paste(&dir, &[s.path(&format!("src/{name}"))], true);
+    assert_eq!(s.names(&format!("src/{name}")), ["a.txt", "b.txt"]);
+    assert!(!extended.join(&name).exists());
+    assert!(result.is_err());
+}
+
+#[test]
+fn a_partly_undone_move_can_be_finished_later() {
+    let s = Sandbox::new("undo_partly");
+    let (a, b) = (s.write("src/a.txt", "a"), s.write("src/b.txt", "b"));
+    let (_, records) = cut(&s.path("dst"), &[a, b]);
+    let open = fs::OpenOptions::new().read(true).share_mode(1).open(s.path("dst/b.txt")).unwrap();
+    let first = execute_undo(no_window(), &records[0]).unwrap();
+    drop(open);
+    assert_eq!((s.names("src"), s.names("dst")), (vec!["a.txt".into()], vec!["b.txt".into()]));
+    execute_undo(no_window(), &first.left.unwrap()).unwrap();
+    assert_eq!(s.names("src"), ["a.txt", "b.txt"]);
+    execute_redo(no_window(), &first.done).unwrap();
+    assert_eq!((s.names("src"), s.names("dst")), (vec!["b.txt".into()], vec!["a.txt".into()]));
+}
+
+#[test]
+fn a_partly_restored_delete_keeps_the_rest_for_later() {
+    let s = Sandbox::with_recycle_bin("restore_partly");
+    let a = s.write("src/a.txt", "a");
+    com_delete_paths(no_window(), std::slice::from_ref(&a), false).unwrap();
+    let missing = s.path("src/never_deleted.txt");
+    let record = UndoRecord::recycle_delete(vec![a.clone(), missing.clone()]);
+    let result = execute_undo(no_window(), &record).unwrap();
+    assert_eq!(result.done, UndoRecord::recycle_delete(vec![a]));
+    assert_eq!(result.left, Some(UndoRecord::recycle_delete(vec![missing])));
+}
+
+#[test]
+fn rename_refuses_a_taken_name_but_allows_a_change_of_case() {
+    let s = Sandbox::new("rename");
+    let a = s.write("src/a.txt", "a");
+    s.write("src/b.txt", "b");
+    assert!(com_rename_item(no_window(), &a, "b.txt").is_err());
+    assert_eq!((s.read("src/a.txt"), s.read("src/b.txt")), ("a".into(), "b".into()));
+    com_rename_item(no_window(), &a, "A.txt").unwrap();
+    assert_eq!(s.names("src"), ["A.txt", "b.txt"]);
 }

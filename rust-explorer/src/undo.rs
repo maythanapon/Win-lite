@@ -184,8 +184,10 @@ pub mod win {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use windows::core::{implement, GUID, HRESULT, PCSTR, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    use windows::Win32::Foundation::{ERROR_NOT_SAME_DEVICE, HWND};
+    use windows::Win32::Storage::FileSystem::{
+        CopyFileW, MoveFileExW, FILE_ATTRIBUTE_DIRECTORY, MOVE_FILE_FLAGS,
+    };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
         COINIT_APARTMENTTHREADED,
@@ -200,6 +202,7 @@ pub mod win {
         COPYENGINE_S_PENDING, COPYENGINE_S_USER_IGNORED,
         FILEOPERATION_FLAGS,
         FOFX_ADDUNDORECORD, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
+        FOF_WANTNUKEWARNING,
         KF_FLAG_DEFAULT, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
         SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEEDITING,
     };
@@ -218,10 +221,10 @@ pub mod win {
         pid: 12,
     };
 
-    struct ComScope(bool);
+    pub(crate) struct ComScope(bool);
 
     impl ComScope {
-        fn enter() -> Self {
+        pub(crate) fn enter() -> Self {
             let ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             Self(ok)
         }
@@ -235,11 +238,11 @@ pub mod win {
         }
     }
 
-    fn to_wide(s: &str) -> Vec<u16> {
+    pub(crate) fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
-    unsafe fn take_pwstr(pw: PWSTR) -> String {
+    pub(crate) unsafe fn take_pwstr(pw: PWSTR) -> String {
         if pw.0.is_null() {
             return String::new();
         }
@@ -277,6 +280,17 @@ pub mod win {
     const FOFX_RECYCLEONDELETE: FILEOPERATION_FLAGS = FILEOPERATION_FLAGS(0x0008_0000);
     const CMIC_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
 
+    /// Moves or renames within one volume, failing if `dst` exists. `fs::rename` would
+    /// replace it.
+    fn move_no_replace(src: &str, dst: &str) -> windows::core::Result<()> {
+        let src = to_wide(&maybe_extended_path(src));
+        let dst = to_wide(&maybe_extended_path(dst));
+        unsafe {
+            MoveFileExW(PCWSTR(src.as_ptr()), PCWSTR(dst.as_ptr()), MOVE_FILE_FLAGS(0))
+        }
+    }
+
+    /// Copies into a path that must not exist yet, so nothing is replaced or merged.
     fn copy_recursive_long(src: &Path, dst: &Path) -> Result<(), String> {
         let src_ext = PathBuf::from(maybe_extended_path(&src.to_string_lossy()));
         let dst_ext = PathBuf::from(maybe_extended_path(&dst.to_string_lossy()));
@@ -286,17 +300,18 @@ pub mod win {
             return Err(format!("Skipping symlink during long-path copy: {}", src.display()));
         }
         if meta.is_dir() {
-            fs::create_dir_all(&dst_ext)
+            fs::create_dir(&dst_ext)
                 .map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
-            let rd = fs::read_dir(&src_ext)
-                .map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
-            for entry in rd.flatten() {
+            let unreadable = |e: std::io::Error| format!("Failed reading {}: {e}", src.display());
+            for entry in fs::read_dir(&src_ext).map_err(unreadable)? {
+                let entry = entry.map_err(unreadable)?;
                 copy_recursive_long(&entry.path(), &dst.join(entry.file_name()))?;
             }
             Ok(())
         } else {
-            fs::copy(&src_ext, &dst_ext)
-                .map(|_| ())
+            let from = to_wide(&src_ext.to_string_lossy());
+            let to = to_wide(&dst_ext.to_string_lossy());
+            unsafe { CopyFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), true) }
                 .map_err(|e| format!("Failed copying {}: {e}", src.display()))
         }
     }
@@ -310,10 +325,12 @@ pub mod win {
         let flags = if permanent {
             FOF_NOCONFIRMATION | FOF_NOERRORUI
         } else {
+            // Without the warning, a drive that has no Recycle Bin deletes for good.
             FOF_ALLOWUNDO
                 | FOFX_ADDUNDORECORD
                 | FOFX_RECYCLEONDELETE
                 | FOF_NOCONFIRMATION
+                | FOF_WANTNUKEWARNING
                 | FOF_NOERRORUI
         };
 
@@ -398,6 +415,10 @@ pub mod win {
         if new_path == old_p {
             return Ok(old_clean);
         }
+        // A change of case only finds the item itself.
+        if new_path_str.to_lowercase() != old_clean.to_lowercase() && path_exists(&new_path_str) {
+            return Err(format!("\"{clean_name}\" already exists here"));
+        }
 
         let _com = ComScope::enter();
         if old_clean.len() < 255 && new_path_str.len() < 255 {
@@ -418,10 +439,7 @@ pub mod win {
             }
         }
 
-        fs::rename(
-            maybe_extended_path(&old_clean),
-            maybe_extended_path(&new_path_str),
-        )
+        move_no_replace(&old_clean, &new_path_str)
         .map_err(|e| format!("Rename failed: {e}"))?;
         Ok(new_path_str)
     }
@@ -682,6 +700,7 @@ pub mod win {
             flags |= FOF_NOCONFIRMATION;
         }
         let op = create_file_op(hwnd, flags)?;
+        let mut cancelled = false;
         let mut com_pairs: Vec<Transferred> = Vec::new();
         let mut long_pairs: Vec<(String, String)> = Vec::new();
 
@@ -725,6 +744,7 @@ pub mod win {
             }
         }
 
+        let requested = com_pairs.len() + long_pairs.len();
         if !com_pairs.is_empty() {
             let finished = Rc::new(RefCell::new(Vec::new()));
             let sink: IFileOperationProgressSink = TransferSink(finished.clone()).into();
@@ -733,6 +753,7 @@ pub mod win {
                     .Advise(&sink)
                     .map_err(|e| format!("File operation failed: {e}"))?;
                 if let Err(e) = op.PerformOperations() {
+                    cancelled = e.code() == COPYENGINE_E_USER_CANCELLED;
                     outcome.problem = Some(describe_failure(e.code()));
                 } else if op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false) {
                     outcome.problem = Some(SKIPPED.to_string());
@@ -740,6 +761,7 @@ pub mod win {
                 let _ = op.Unadvise(cookie);
             }
             let finished = finished.borrow();
+            cancelled |= finished.iter().any(|f| f.result == COPYENGINE_E_USER_CANCELLED);
             for mut item in com_pairs {
                 let key = norm_key(&item.src);
                 let Some(end) = finished.iter().rev().find(|f| f.src_key == key) else {
@@ -761,6 +783,9 @@ pub mod win {
             }
         }
 
+        if cancelled {
+            long_pairs.clear();
+        }
         for (src, dst) in long_pairs {
             let result = if path_exists(&dst) {
                 Err(format!("Already exists: {dst}"))
@@ -773,6 +798,9 @@ pub mod win {
             }
         }
 
+        if outcome.done.len() < requested {
+            outcome.problem.get_or_insert_with(|| SKIPPED.to_string());
+        }
         match outcome.problem {
             Some(e) if outcome.done.is_empty() => Err(e),
             _ => Ok(outcome),
@@ -780,14 +808,18 @@ pub mod win {
     }
 
     fn transfer_long(src: &str, dst: &str, is_move: bool) -> Result<(), String> {
-        let src_ext = PathBuf::from(maybe_extended_path(src));
-        if !is_move {
-            return copy_recursive_long(Path::new(src), Path::new(dst));
-        }
-        if fs::rename(&src_ext, maybe_extended_path(dst)).is_ok() {
-            return Ok(());
+        if is_move {
+            match move_no_replace(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.code() == ERROR_NOT_SAME_DEVICE.to_hresult() => {}
+                Err(e) => return Err(format!("Failed moving {src}: {e}")),
+            }
         }
         copy_recursive_long(Path::new(src), Path::new(dst))?;
+        if !is_move {
+            return Ok(());
+        }
+        let src_ext = PathBuf::from(maybe_extended_path(src));
         if src_ext.is_dir() {
             fs::remove_dir_all(&src_ext).map_err(|e| e.to_string())
         } else {
@@ -795,30 +827,72 @@ pub mod win {
         }
     }
 
-    /// Moves items for undo and redo. Does nothing at all if a destination is taken,
-    /// so a file made since then is never overwritten.
-    fn move_back(
-        hwnd: HWND,
-        pairs: &[(String, String)],
-    ) -> Result<(usize, Option<String>), String> {
+    /// What an undo or redo did.
+    #[derive(Debug)]
+    pub struct Reversal {
+        pub note: String,
+        pub select: Option<String>,
+        /// The part that worked, which can now be reversed the other way.
+        pub done: UndoRecord,
+        /// The part that did not, which can be tried again.
+        pub left: Option<UndoRecord>,
+    }
+
+    impl Reversal {
+        fn whole(note: String, select: Option<String>, record: &UndoRecord) -> Self {
+            Self { note, select, done: record.clone(), left: None }
+        }
+
+        /// Splits `items` by whether each one worked.
+        fn split<T: Clone>(
+            verb: &str,
+            items: &[T],
+            worked: &[bool],
+            select: Option<String>,
+            record: impl Fn(Vec<T>) -> UndoRecord,
+        ) -> Self {
+            let part = |keep: bool| -> Vec<T> {
+                let both = items.iter().zip(worked);
+                both.filter(|(_, w)| **w == keep).map(|(i, _)| i.clone()).collect()
+            };
+            let (done, left) = (part(true), part(false));
+            let mut note = format!("{verb} ({} item(s))", done.len());
+            if !left.is_empty() {
+                note.push_str(&format!(" - {} left, try again", left.len()));
+            }
+            Self {
+                note,
+                select,
+                done: record(done),
+                left: (!left.is_empty()).then(|| record(left)),
+            }
+        }
+    }
+
+    /// Moves items for undo and redo, returning which ones worked. Does nothing at all if
+    /// a destination is taken, so a file made since then is never overwritten.
+    fn move_back(hwnd: HWND, pairs: &[(String, String)]) -> Result<Vec<bool>, String> {
         if let Some((_, taken)) = pairs.iter().find(|(_, dst)| path_exists(dst)) {
             return Err(format!("Another item is already at {taken}; nothing was moved"));
         }
         let outcome = com_copy_or_move_pairs(hwnd, pairs, true, Conflict::Ask)?;
-        let first = outcome.done.first().map(|t| t.dst.clone());
-        Ok((outcome.done.len(), first))
+        if outcome.done.is_empty() {
+            return Err("The items are no longer there".to_string());
+        }
+        let done: Vec<String> = outcome.done.iter().map(|t| norm_key(&t.src)).collect();
+        Ok(pairs.iter().map(|(src, _)| done.contains(&norm_key(src))).collect())
     }
 
     /// Restores recycled items matching `original_paths` from the Windows Recycle Bin
     /// via `FOLDERID_RecycleBinFolder` and the Shell `"undelete"` verb. When a path was
     /// deleted more than once, the latest one comes back. Does nothing at all if
-    /// something is already at one of the paths.
+    /// something is already at one of the paths. Returns which ones were restored.
     pub fn restore_from_recycle_bin(
         hwnd: HWND,
         original_paths: &[String],
-    ) -> Result<usize, String> {
+    ) -> Result<Vec<bool>, String> {
         if original_paths.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         if let Some(taken) = original_paths.iter().find(|p| path_exists(p)) {
             return Err(format!("Another item is already at {taken}; nothing was restored"));
@@ -878,13 +952,15 @@ pub mod win {
             }
         }
 
-        let restored = latest
+        let restored: Vec<bool> = latest
             .iter()
-            .flatten()
-            .filter(|(_, item)| unsafe { invoke_undelete_verb(hwnd, item) }.is_ok())
-            .count();
+            .map(|found| match found {
+                Some((_, item)) => unsafe { invoke_undelete_verb(hwnd, item) }.is_ok(),
+                None => false,
+            })
+            .collect();
 
-        if restored == 0 {
+        if !restored.contains(&true) {
             Err("Could not find deleted item(s) in Recycle Bin to restore".to_string())
         } else {
             Ok(restored)
@@ -1165,8 +1241,8 @@ pub mod win {
         invoke_shell_verb(hwnd, item, b"undelete\0")
     }
 
-    /// Executes an `UndoRecord`, returning `(status_note, optional_select_path)`.
-    pub fn execute_undo(hwnd: HWND, record: &UndoRecord) -> Result<(String, Option<String>), String> {
+    /// Executes an `UndoRecord`.
+    pub fn execute_undo(hwnd: HWND, record: &UndoRecord) -> Result<Reversal, String> {
         match &record.action {
             UndoAction::Rename { old_path, new_path } => {
                 let old_name = Path::new(old_path)
@@ -1174,11 +1250,15 @@ pub mod win {
                     .and_then(|s| s.to_str())
                     .ok_or_else(|| "Invalid original name".to_string())?;
                 let restored = com_rename_item(hwnd, new_path, old_name)?;
-                Ok((format!("Undid rename -> {old_name}"), Some(restored)))
+                Ok(Reversal::whole(format!("Undid rename -> {old_name}"), Some(restored), record))
             }
             UndoAction::NewFolder { path } => {
                 com_delete_paths(hwnd, std::slice::from_ref(path), false)?;
-                Ok(("Undid new folder (moved to Recycle Bin)".to_string(), None))
+                Ok(Reversal::whole(
+                    "Undid new folder (moved to Recycle Bin)".to_string(),
+                    None,
+                    record,
+                ))
             }
             UndoAction::Copy { created_paths } => {
                 let existing: Vec<String> = created_paths
@@ -1191,26 +1271,33 @@ pub mod win {
                 }
                 let count = existing.len();
                 com_delete_paths(hwnd, &existing, false)?;
-                Ok((format!("Undid copy ({count} item(s) recycled)"), None))
+                Ok(Reversal::whole(format!("Undid copy ({count} item(s) recycled)"), None, record))
             }
             UndoAction::Move { items } => {
                 let reverse_pairs: Vec<(String, String)> = items
                     .iter()
                     .map(|(orig_src, moved_dst)| (moved_dst.clone(), orig_src.clone()))
                     .collect();
-                let (count, first) = move_back(hwnd, &reverse_pairs)?;
-                Ok((format!("Undid move ({count} item(s))"), first))
+                let worked = move_back(hwnd, &reverse_pairs)?;
+                let first = items.first().map(|(src, _)| src.clone());
+                Ok(Reversal::split("Undid move", items, &worked, first, UndoRecord::moved))
             }
             UndoAction::RecycleDelete { original_paths } => {
-                let count = restore_from_recycle_bin(hwnd, original_paths)?;
+                let worked = restore_from_recycle_bin(hwnd, original_paths)?;
                 let first = original_paths.first().cloned();
-                Ok((format!("Restored {count} item(s) from Recycle Bin"), first))
+                Ok(Reversal::split(
+                    "Restored from Recycle Bin",
+                    original_paths,
+                    &worked,
+                    first,
+                    UndoRecord::recycle_delete,
+                ))
             }
         }
     }
 
-    /// Re-applies an `UndoRecord` that was previously undone, returning `(status_note, optional_select_path)`.
-    pub fn execute_redo(hwnd: HWND, record: &UndoRecord) -> Result<(String, Option<String>), String> {
+    /// Re-applies an `UndoRecord` that was previously undone.
+    pub fn execute_redo(hwnd: HWND, record: &UndoRecord) -> Result<Reversal, String> {
         match &record.action {
             UndoAction::Rename { old_path, new_path } => {
                 let new_name = Path::new(new_path)
@@ -1218,21 +1305,22 @@ pub mod win {
                     .and_then(|s| s.to_str())
                     .ok_or_else(|| "Invalid target name".to_string())?;
                 let renamed = com_rename_item(hwnd, old_path, new_name)?;
-                Ok((format!("Redid rename -> {new_name}"), Some(renamed)))
+                Ok(Reversal::whole(format!("Redid rename -> {new_name}"), Some(renamed), record))
             }
             UndoAction::NewFolder { path } => {
-                fs::create_dir_all(maybe_extended_path(path))
+                fs::create_dir(maybe_extended_path(path))
                     .map_err(|e| format!("Redo new folder failed: {e}"))?;
-                Ok(("Redid new folder".to_string(), Some(path.clone())))
+                Ok(Reversal::whole("Redid new folder".to_string(), Some(path.clone()), record))
             }
             UndoAction::Copy { created_paths } => {
-                let count = restore_from_recycle_bin(hwnd, created_paths)?;
+                let worked = restore_from_recycle_bin(hwnd, created_paths)?;
                 let first = created_paths.first().cloned();
-                Ok((format!("Redid copy ({count} item(s) restored)"), first))
+                Ok(Reversal::split("Redid copy", created_paths, &worked, first, UndoRecord::copy))
             }
             UndoAction::Move { items } => {
-                let (count, first) = move_back(hwnd, items)?;
-                Ok((format!("Redid move ({count} item(s))"), first))
+                let worked = move_back(hwnd, items)?;
+                let first = items.first().map(|(_, dst)| dst.clone());
+                Ok(Reversal::split("Redid move", items, &worked, first, UndoRecord::moved))
             }
             UndoAction::RecycleDelete { original_paths } => {
                 let existing: Vec<String> = original_paths
@@ -1245,7 +1333,7 @@ pub mod win {
                 }
                 let count = existing.len();
                 com_delete_paths(hwnd, &existing, false)?;
-                Ok((format!("Redid delete ({count} item(s) recycled)"), None))
+                Ok(Reversal::whole(format!("Redid delete ({count} item(s) recycled)"), None, record))
             }
         }
     }
