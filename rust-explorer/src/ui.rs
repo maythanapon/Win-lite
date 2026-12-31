@@ -4,22 +4,25 @@ use crate::fs_win::{
     clipboard_get_files, clipboard_has_files, clipboard_set_files, copy_text_to_clipboard,
     create_new_folder, delete_paths, empty_recycle_bin, enumerate_drives,
     enumerate_wsl_distros, get_memory_usage_mb, init_ole, load_embedded_icon,
-    local_utc_offset_secs, open_properties_async,
+    local_utc_offset_secs, open_new_window,
     open_terminal_async, quick_access_dirs, read_dir_entries,
     read_text_from_clipboard, register_drop_target, rename_entry, shell_open_async,
-    start_drag_drop, to_wide, trim_working_set, uninit_ole, unregister_drop_target,
+    send_path, show_properties, start_drag_drop, to_wide, trim_working_set, uninit_ole, unregister_drop_target,
     AsyncIconStore, DropPayload, OpDonePayload, WM_EXPLORER_DRAG_LEAVE, WM_EXPLORER_DRAG_OVER,
     WM_EXPLORER_DROP, WM_EXPLORER_ICON_READY, WM_EXPLORER_OP_DONE,
 };
 use crate::search::{spawn_search, SearchBatch, MAX_FOUND, WM_EXPLORER_SEARCH};
 use crate::shell_menu;
 use parking_lot::Mutex;
+use rust_explorer::moved_tab::{self, MovedTab};
 use rust_explorer::archive::win::{compress_paths, extract_archive};
 use rust_explorer::archive::{archive_stem, is_supported_archive, ArchiveFormat};
 use rust_explorer::cloud::CloudState;
 use rust_explorer::columns::{Column, Columns};
 use rust_explorer::frequent::unpinned_frequent;
 use rust_explorer::frequent::win::{spawn_frequent_load, WM_EXPLORER_FREQUENT_READY};
+use rust_explorer::suggest::win::{spawn_subfolder_names, SubfolderNames, WM_EXPLORER_SUBFOLDERS};
+use rust_explorer::suggest::Suggestions;
 use rust_explorer::taken::{self, win::WM_EXPLORER_TAKEN_READY};
 use rust_explorer::this_pc::win::{spawn_downloads_load, WM_EXPLORER_DOWNLOADS_READY};
 use rust_explorer::this_pc::{CardGrid, Download};
@@ -42,24 +45,27 @@ use rust_explorer::nav::{
     selected_entries, set_entries, set_local_utc_offset_secs, uses_date_taken,
 };
 use rust_explorer::preview::win::{spawn_preview_load, WM_EXPLORER_PREVIEW_READY};
-use rust_explorer::preview::{PreviewData, PreviewKind};
+use rust_explorer::preview::{clock, scroll_page, PreviewData, PreviewKind, Scrolled};
 use rust_explorer::theme::{
     self, dwm_window_config, is_theme_setting_change, load_shared_theme_preset,
     parse_colorization_argb, save_shared_theme_preset, BackdropKind, ExplorerPalette, Rgba,
     ThemeMode, ThemePreset, WINLITE_CONFIG_BROADCAST_MSG, WINLITE_THEME_BROADCAST_MSG,
 };
-use rust_explorer::transfer::{drop_effect, drop_files, paste_files, TransferReport};
+use rust_explorer::transfer::{create_shortcuts, drop_effect, drop_files, paste_files, TransferReport};
 use rust_explorer::undo::win::{
     delete_recycle_bin_by_fs_paths, enumerate_recycle_bin_entries, execute_redo, execute_undo,
     restore_all_recycle_bin, restore_recycle_bin_by_fs_paths, Conflict,
 };
 use rust_explorer::undo::{UndoRecord, UndoStack};
+use rust_explorer::video::{
+    VideoPlayer, VIDEO_ENDED, VIDEO_FAILED, VIDEO_REDRAW, WM_EXPLORER_VIDEO,
+};
 use rust_explorer::watcher::{DirChangeEvent, DirWatcherManager, WM_EXPLORER_DIR_CHANGED};
 use rust_explorer::window_state::{
     load_window_state, save_window_state, WindowState, DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_ZOOM,
     MIN_ZOOM,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::mem::{size_of, transmute, zeroed};
 use std::path::Path;
@@ -79,7 +85,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_LINK, DROPEFFECT_NONE};
-use windows::Win32::System::SystemServices::MK_LBUTTON;
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -91,7 +97,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use win_lite_core::popup_menu::{show_popup_menu, MenuAlign, MenuItem};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    CreateWindowExW, GetAncestor, GetClassNameW, WindowFromPoint, GA_ROOT, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, KillTimer, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS,
@@ -101,13 +107,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY,
     WM_DPICHANGED, WM_DRAWITEM, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE,
     WM_INITMENUPOPUP, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
-    WM_MENUCHAR, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
+    WM_MENUCHAR, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
     WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WPF_RESTORETOMAXIMIZED,
-    WS_OVERLAPPEDWINDOW,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 
 const WM_ACTIVATE: u32 = 0x0006;
 const TIMER_MEM_TRIM: usize = 9001;
+const TIMER_VIDEO: usize = 9002;
+const VIDEO_TICK_MS: u32 = 500;
 const MEM_TRIM_DELAY_MS: u32 = 3500;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CAPTURECHANGED: u32 = 0x0215;
@@ -192,6 +200,8 @@ fn gesture_api() -> &'static GestureApi {
 pub const WINDOW_CLASS_NAME: &str = "MyExplorerWindowClass";
 pub const COPYDATA_OPEN_PATH: usize = 0x5245_0001;
 pub const COPYDATA_SELECT_PATH: usize = 0x5245_0002;
+/// A tab from another window, as text from `moved_tab::to_text`.
+const COPYDATA_MOVED_TAB: usize = 0x5245_0003;
 
 const TAB_BAR_H: f32 = 38.0;
 const NAV_BAR_H: f32 = 46.0;
@@ -254,6 +264,10 @@ const CMD_VIEW_SPLIT: usize = 2059;
 const CMD_VIEW_HIDDEN: usize = 2060;
 const CMD_MORE_SESSION: usize = 2061;
 const CMD_MORE_TERMINAL: usize = 2062;
+const CMD_NEW_WINDOW: usize = 2063;
+const CMD_DROP_COPY: usize = 2085;
+const CMD_DROP_MOVE: usize = 2086;
+const CMD_DROP_SHORTCUT: usize = 2087;
 const CMD_MORE_THEMES: usize = 2064;
 const CMD_RECYCLE_OPEN: usize = 2066;
 const CMD_RECYCLE_EMPTY: usize = 2067;
@@ -290,6 +304,7 @@ enum HitAction {
     NavRefresh,
     Breadcrumb(String),
     AddressBox,
+    Suggestion(usize),
     SearchBox,
     CmdNewFolder,
     CmdExtract,
@@ -330,6 +345,8 @@ enum HitAction {
     ThemeSelect(ThemePreset),
     PreviewBackdrop,
     PreviewModal,
+    VideoPlay,
+    VideoSeek,
 }
 
 /// A column edge that is being dragged.
@@ -413,9 +430,17 @@ struct PreviewOverlayState {
     request_id: u64,
     data: Option<PreviewData>,
     scroll_y: i32,
+    /// How far the last painted content scrolls.
+    most_scroll: i32,
+    entry: Option<FileEntry>,
+    /// Where the video plays. `None` for anything else.
+    video_place: Option<RECT>,
+    video_failed: bool,
 }
 
 thread_local! {
+    static PREVIEW_SHOWN: Cell<bool> = const { Cell::new(false) };
+    static VIDEO: RefCell<Option<VideoPlayer>> = const { RefCell::new(None) };
     static D2D: RefCell<Option<D2dRenderer>> = const { RefCell::new(None) };
     static WATCHER: RefCell<Option<DirWatcherManager>> = const { RefCell::new(None) };
     static TRACKING_LEAVE: RefCell<bool> = const { RefCell::new(false) };
@@ -444,6 +469,8 @@ struct ExplorerState {
     edit_buf: String,
     edit_cursor: usize,
     edit_select_all: bool,
+    suggestions: Suggestions,
+    tab_drag: Option<TabDrag>,
     rename_target_path: Option<String>,
     rename_locked_ext: Option<String>,
     sidebar_rename_idx: Option<usize>,
@@ -463,6 +490,7 @@ struct ExplorerState {
     split_ratio: f32,
     was_minimized: bool,
     drag_candidate: Option<(i32, i32, usize, usize)>, // (x, y, pane, row)
+    right_drag_candidate: Option<(i32, i32, usize, usize)>,
     drag_pending_collapse: Option<(usize, usize)>,   // (pane, row)
     marquee: Option<MarqueeState>,
     drop_hover_hitbox: Option<usize>,
@@ -569,7 +597,13 @@ static WINLITE_THEME_MSG: AtomicU32 = AtomicU32::new(0);
 static WINLITE_LANG_MSG: AtomicU32 = AtomicU32::new(0);
 static WINLITE_CONFIG_MSG: AtomicU32 = AtomicU32::new(0);
 
-pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) -> Result<(), String> {
+/// `at` is where on the screen the tabs of a new window should be.
+pub fn run_explorer(
+    initial_dir: Option<String>,
+    select_file: Option<String>,
+    at: Option<(i32, i32)>,
+    moved_tab: Option<String>,
+) -> Result<(), String> {
     set_local_utc_offset_secs(local_utc_offset_secs());
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -581,7 +615,10 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
         WINLITE_LANG_MSG.store(RegisterWindowMessageW(PCWSTR(lang_msg_w.as_ptr())), Ordering::Relaxed);
     }
     win_lite_core::i18n::init_language();
-    let saved_raw_ws = load_window_state();
+    let mut saved_raw_ws = load_window_state();
+    if let (Some(ws), Some((x, y))) = (saved_raw_ws.as_mut(), at) {
+        (ws.left, ws.top, ws.maximized) = (x - 80, y - 50, false);
+    }
     let initial_preset = load_shared_theme_preset()
         .or_else(|| saved_raw_ws.as_ref().map(|ws| ws.theme))
         .unwrap_or_default();
@@ -665,7 +702,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
             Default::default(),
             PCWSTR(class_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             win_x,
             win_y,
             win_w,
@@ -681,7 +718,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
         let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(small_icon.0 as isize));
 
         apply_win11_dwm(hwnd, initial_preset, sys_mode);
-        let _ = register_drop_target(hwnd, drop_effect_at);
+        let _ = register_drop_target(hwnd, drop_effect_at, drop_folder_at);
 
         D2D.with(|cell| {
             *cell.borrow_mut() = D2dRenderer::new(hwnd).ok();
@@ -698,7 +735,11 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
             .as_ref()
             .map(|s| s.restore_tabs)
             .unwrap_or(false);
-        let show_hidden = !ephemeral_session && saved_session.as_ref().is_some_and(|s| s.show_hidden);
+        let moved_tab = moved_tab.and_then(|text| MovedTab::from_text(&text));
+        let show_hidden = match &moved_tab {
+            Some(moved) => moved.show_hidden,
+            None => !ephemeral_session && saved_session.as_ref().is_some_and(|s| s.show_hidden),
+        };
         let mut panes = match (ephemeral_session, saved_session) {
             (false, Some(sess)) if sess.restore_tabs => {
                 build_panes_from_session(&sess, show_hidden)
@@ -714,6 +755,10 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
                 }
                 load_tab_contents(t, show_hidden);
             }
+        }
+        if let Some(mut moved) = moved_tab {
+            load_tab_contents(&mut moved.tab, show_hidden);
+            *panes.tab_mut() = moved.finish();
         }
         if let Some(sel) = select_file.as_deref() {
             select_matching_path(panes.tab_mut(), sel);
@@ -743,6 +788,8 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
                 focus: TextFocus::None,
                 edit_buf: String::new(),
                 edit_cursor: 0,
+            suggestions: Suggestions::default(),
+            tab_drag: None,
                 edit_select_all: false,
                 rename_target_path: None,
                 rename_locked_ext: None,
@@ -763,6 +810,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
                 split_ratio: 0.5,
                 was_minimized: false,
                 drag_candidate: None,
+            right_drag_candidate: None,
                 drag_pending_collapse: None,
                 marquee: None,
                 drop_hover_hitbox: None,
@@ -797,6 +845,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
                     state.last_normal_rect = Some((initial_rc.left, initial_rc.top, w, h));
                 }
                 state.window_ready = true;
+                sync_active_search(state);
             }
         }
 
@@ -1043,6 +1092,33 @@ fn sync_active_search(state: &mut ExplorerState) {
     }
 }
 
+/// Starts editing the address of the current tab.
+fn edit_address(state: &mut ExplorerState) {
+    state.focus = TextFocus::AddressEdit;
+    state.suggestions = Suggestions::default();
+    set_address_text(state, state.tab().location.address_text());
+    state.edit_select_all = true;
+}
+
+fn set_address_text(state: &mut ExplorerState, text: String) {
+    state.edit_cursor = text.chars().count();
+    state.edit_buf = text;
+    state.edit_select_all = false;
+    sync_suggestions(state);
+}
+
+fn sync_suggestions(state: &mut ExplorerState) {
+    let text = (state.focus == TextFocus::AddressEdit).then_some(state.edit_buf.as_str());
+    if let Some(folder) = state.suggestions.follow(text) {
+        spawn_subfolder_names(state.hwnd(), folder, state.show_hidden);
+    }
+}
+
+fn with_caret(text: &str, cursor: usize) -> String {
+    let at = char_to_byte(text, cursor);
+    format!("{}|{}", &text[..at], &text[at..])
+}
+
 fn select_matching_path(tab: &mut TabState, target_path: &str) -> bool {
     let target_lower = target_path.to_lowercase();
     for (row, &ei) in tab.filtered_indices.iter().enumerate() {
@@ -1132,8 +1208,25 @@ fn save_current_session() {
 }
 
 fn remember_active_view(state: &mut ExplorerState) {
+    // Another window may have saved some since.
+    if let Some(saved) = load_folder_views() {
+        state.folder_views = saved;
+    }
     remember_folder_view(state.panes.active().tab(), &mut state.folder_views);
     save_folder_views(&state.folder_views);
+}
+
+/// Takes over what another window changed while this one was in the background.
+fn load_shared_settings(state: &mut ExplorerState) {
+    if let Some(views) = load_folder_views() {
+        state.folder_views = views;
+    }
+    let is_changing_pins = state.focus == TextFocus::SidebarRename
+        || state.sidebar_drag_candidate.is_some()
+        || state.sidebar_dragging_idx.is_some();
+    if let Some(pins) = load_quick_access().filter(|_| !is_changing_pins) {
+        state.quick_dirs = pins;
+    }
 }
 
 /// Puts the dates read since the last time into the tabs that use them.
@@ -1339,6 +1432,14 @@ fn compute_quick_insert_slot(rects: &[RECT], y: i32) -> usize {
 }
 
 /// What dropping `sources` at a screen point would do, for the mouse pointer.
+fn drop_folder_at(hwnd: HWND, mut pt: POINT) -> Option<String> {
+    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+    match resolve_drop_target(STATE.lock().as_ref()?, pt.x, pt.y).0? {
+        DropTarget::CopyMoveToDir(folder) => Some(folder),
+        DropTarget::PinToQuickAccess => None,
+    }
+}
+
 fn drop_effect_at(hwnd: HWND, mut pt: POINT, sources: &[String], ctrl_held: bool, shift_held: bool) -> DROPEFFECT {
     let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
     let target = STATE.lock().as_ref().and_then(|state| resolve_drop_target(state, pt.x, pt.y).0);
@@ -1461,18 +1562,22 @@ fn resolve_drop_target(
 
 fn open_new_tab(state: &mut ExplorerState, loc: Location, select_path: Option<&str>) {
     let show_hidden = state.show_hidden;
-    if loc == Location::ThisPc {
-        state.drives = enumerate_drives();
-        spawn_downloads_load(state.hwnd());
-        state.wsl_distros = enumerate_wsl_distros();
-    } else if matches!(&loc, Location::Dir(p) if is_wsl_root(p)) {
-        state.wsl_distros = enumerate_wsl_distros();
-    }
     let mut tab = TabState::new(loc);
     apply_folder_view(&mut tab, &state.folder_views);
     load_tab_contents(&mut tab, show_hidden);
     if let Some(sel) = select_path {
         select_matching_path(&mut tab, sel);
+    }
+    add_tab(state, tab);
+}
+
+fn add_tab(state: &mut ExplorerState, tab: TabState) {
+    if tab.location == Location::ThisPc {
+        state.drives = enumerate_drives();
+        spawn_downloads_load(state.hwnd());
+        state.wsl_distros = enumerate_wsl_distros();
+    } else if matches!(&tab.location, Location::Dir(p) if is_wsl_root(p)) {
+        state.wsl_distros = enumerate_wsl_distros();
     }
     let pane = state.panes.active_mut();
     pane.tabs.push(tab);
@@ -1501,6 +1606,83 @@ fn show_file(state: &mut ExplorerState, loc: Location, path: &str) {
     if let Some(row) = state.tab().focused_idx {
         ensure_row_visible(state, row);
     }
+}
+
+/// A tab that is being dragged.
+#[derive(Clone, Copy)]
+struct TabDrag {
+    start: (i32, i32),
+    index: usize,
+    is_moving: bool,
+    /// Away from the tab strip: releasing it there gives it a window of its own.
+    is_out: bool,
+}
+
+fn drag_tab(state: &mut ExplorerState, drag: &mut TabDrag, x: i32, y: i32) {
+    let scale = dpi_scale(state.hwnd());
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(state.hwnd(), &mut client) };
+    let strip = -px(40, scale)..px(100, scale);
+    let is_out = !strip.contains(&y) || !(-px(20, scale)..client.right + px(20, scale)).contains(&x);
+    if is_out != drag.is_out {
+        drag.is_out = is_out;
+        state.status_note = is_out.then(|| "Release to move this tab to another window".to_string());
+    }
+    let under = state.hitboxes.iter().find_map(|hit| match hit.action {
+        HitAction::TabSelect(i) if (hit.rect.left..hit.rect.right).contains(&x) => Some(i),
+        _ => None,
+    });
+    if let Some(to) = under.filter(|&to| !is_out && to != drag.index) {
+        state.panes.active_mut().move_tab(drag.index, to);
+        drag.index = to;
+    }
+}
+
+/// Moves a tab to the My Explorer window under the mouse, or else to a new one. Returns whether
+/// this window is left without tabs.
+fn move_tab_out(hwnd: HWND, index: usize, mut at: POINT) -> bool {
+    let other = unsafe {
+        let _ = ClientToScreen(hwnd, &mut at);
+        let window = GetAncestor(WindowFromPoint(at), GA_ROOT);
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(window, &mut class) as usize;
+        let is_ours = String::from_utf16_lossy(&class[..len]) == WINDOW_CLASS_NAME;
+        (is_ours && window != hwnd).then_some(window)
+    };
+    let (location, text, is_last) = {
+        let guard = STATE.lock();
+        let Some(state) = guard.as_ref() else { return false };
+        let Some(tab) = state.active_tabs().get(index) else { return false };
+        let is_last = state.active_tabs().len() == 1 && !state.panes.enabled;
+        (tab.location.clone(), moved_tab::to_text(tab, state.show_hidden), is_last)
+    };
+    let folder = match &location {
+        Location::Dir(folder) => Some(folder.as_str()),
+        Location::ThisPc => None,
+        Location::RecycleBin => return false,
+    };
+    let is_moved = match other {
+        Some(window) => send_path(window, COPYDATA_MOVED_TAB, &text),
+        None => !is_last && open_new_window(folder, at, Some(text)).is_ok(),
+    };
+    let mut guard = STATE.lock();
+    let Some(state) = guard.as_mut().filter(|_| is_moved) else { return false };
+    let is_empty = close_tab(state, index);
+    // It is still open, only elsewhere.
+    if state.closed_tabs.last() == Some(&location) {
+        state.closed_tabs.pop();
+    }
+    is_empty
+}
+
+fn open_window_beside(hwnd: HWND, location: &Location) {
+    let folder = match location {
+        Location::Dir(folder) => Some(folder.as_str()),
+        Location::ThisPc | Location::RecycleBin => None,
+    };
+    let mut rect = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
+    let _ = open_new_window(folder, POINT { x: rect.left + 120, y: rect.top + 90 }, None);
 }
 
 fn close_tab(state: &mut ExplorerState, idx: usize) -> bool {
@@ -1902,6 +2084,18 @@ fn spawn_drop_files(
     });
 }
 
+fn spawn_create_shortcuts(hwnd: HWND, dest: String, files: Vec<String>) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let (made, problem) = create_shortcuts(&dest, &files);
+        let note = problem.unwrap_or_else(|| {
+            format!("Created {} shortcut(s) in {}", made.len(), folder_display_name(&dest))
+        });
+        let undos = if made.is_empty() { Vec::new() } else { vec![UndoRecord::copy(made)] };
+        post_op_done(HWND(hwnd_raw as *mut _), note, None, false, undos);
+    });
+}
+
 fn spawn_undo_action(hwnd: HWND, record: UndoRecord) {
     let hwnd_raw = hwnd.0 as isize;
     std::thread::spawn(move || {
@@ -2265,7 +2459,7 @@ fn ensure_row_visible(state: &mut ExplorerState, row: usize) {
     }
 }
 
-fn queue_preview_for_selection(state: &mut ExplorerState) -> Option<(u64, FileEntry)> {
+fn queue_preview_for_selection(state: &mut ExplorerState) -> Option<(u64, FileEntry, usize)> {
     let entry = selected_entries(state.tab())
         .first()
         .cloned()
@@ -2283,7 +2477,83 @@ fn queue_preview_for_selection(state: &mut ExplorerState) -> Option<(u64, FileEn
     state.preview.request_id = state.preview.request_id.wrapping_add(1);
     state.preview.data = None;
     state.preview.scroll_y = 0;
-    Some((state.preview.request_id, entry))
+    state.preview.most_scroll = 0;
+    state.preview.video_failed = false;
+    state.preview.video_place = None;
+    state.preview.entry = Some(entry.clone());
+    Some((state.preview.request_id, entry, 0))
+}
+
+/// Scrolls the preview, or turns the page of a document. Returns whether to repaint.
+fn scroll_preview(state: &mut ExplorerState, step: i32) -> bool {
+    let hwnd = state.hwnd();
+    let preview = &mut state.preview;
+    let Some(data) = preview.data.as_ref() else { return false };
+    match scroll_page(preview.scroll_y, step, preview.most_scroll, data.page, data.pages) {
+        Scrolled::To(y) => std::mem::replace(&mut preview.scroll_y, y) != y,
+        Scrolled::Page(page) => {
+            // One page at a time.
+            if data.request_id == preview.request_id {
+                if let Some(entry) = preview.entry.clone() {
+                    preview.request_id = preview.request_id.wrapping_add(1);
+                    spawn_preview_load(hwnd, preview.request_id, entry, page);
+                }
+            }
+            false
+        }
+    }
+}
+
+fn forget_preview_pictures() {
+    D2D.with(|cell| {
+        if let Ok(mut renderer) = cell.try_borrow_mut() {
+            if let Some(renderer) = renderer.as_mut() {
+                renderer.evict_bitmaps_with_prefix("ql:");
+            }
+        }
+    });
+}
+
+/// Starts, moves or stops the player to match what was just painted.
+fn sync_video(hwnd: HWND) {
+    let is_shown = STATE.lock().as_ref().is_some_and(|state| state.preview.open);
+    if PREVIEW_SHOWN.replace(is_shown) && !is_shown {
+        forget_preview_pictures();
+        schedule_mem_trim(hwnd);
+    }
+    let wanted = STATE.lock().as_ref().and_then(|state| {
+        let preview = &state.preview;
+        let place = preview.video_place.filter(|_| preview.open && !preview.video_failed)?;
+        Some((preview.entry.as_ref()?.path.clone(), place))
+    });
+    VIDEO.with(|cell| {
+        // Starting and stopping can send messages that paint again.
+        let Ok(mut video) = cell.try_borrow_mut() else { return };
+        let Some((path, place)) = wanted else {
+            if video.take().is_some() {
+                let _ = unsafe { KillTimer(hwnd, TIMER_VIDEO) };
+            }
+            return;
+        };
+        match video.as_mut().filter(|video| video.path() == path) {
+            Some(video) => video.move_to(place),
+            None => {
+                *video = None;
+                *video = VideoPlayer::open(hwnd, place, &path);
+                let what = if video.is_some() {
+                    unsafe { SetTimer(hwnd, TIMER_VIDEO, VIDEO_TICK_MS, None) };
+                    return;
+                } else {
+                    VIDEO_FAILED
+                };
+                let _ = unsafe { PostMessageW(hwnd, WM_EXPLORER_VIDEO, WPARAM(what), LPARAM(0)) };
+            }
+        }
+    });
+}
+
+fn with_video<T>(action: impl FnOnce(&VideoPlayer) -> T) -> Option<T> {
+    VIDEO.with(|cell| cell.try_borrow().ok()?.as_ref().map(action))
 }
 
 fn toggle_dual_pane_in_state(state: &mut ExplorerState) {
@@ -2458,6 +2728,15 @@ unsafe extern "system" fn wnd_proc(
                     let mut guard = STATE.lock();
                     if let Some(state) = guard.as_mut() {
                         if state.preview.open && state.preview.request_id == data.request_id {
+                            // Pages are large, so only the shown one is kept.
+                            forget_preview_pictures();
+                            let old_page = state.preview.data.as_ref().map(|old| old.page);
+                            state.preview.scroll_y = match old_page {
+                                // Paging back shows the end of the page.
+                                Some(old) if data.page < old => i32::MAX,
+                                Some(old) if data.page > old => 0,
+                                _ => state.preview.scroll_y,
+                            };
                             state.preview.data = Some(data);
                             repaint = true;
                         }
@@ -2467,6 +2746,25 @@ unsafe extern "system" fn wnd_proc(
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
+            LRESULT(0)
+        }
+        WM_EXPLORER_VIDEO => {
+            match wparam.0 {
+                VIDEO_REDRAW => {
+                    with_video(VideoPlayer::redraw);
+                    return LRESULT(0);
+                }
+                VIDEO_ENDED => {
+                    with_video(VideoPlayer::rewind);
+                }
+                VIDEO_FAILED => {
+                    if let Some(state) = STATE.lock().as_mut() {
+                        state.preview.video_failed = true;
+                    }
+                }
+                _ => {}
+            }
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_EXPLORER_DIR_CHANGED => {
@@ -2602,6 +2900,14 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_EXPLORER_SUBFOLDERS => {
+            let read = Box::from_raw(lparam.0 as *mut SubfolderNames);
+            if let Some(state) = STATE.lock().as_mut() {
+                state.suggestions.loaded(&read.folder, read.names);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_EXPLORER_OP_DONE => {
             let ptr = lparam.0 as *mut OpDonePayload;
             if !ptr.is_null() {
@@ -2670,6 +2976,13 @@ unsafe extern "system" fn wnd_proc(
                                 Location::Dir(target)
                             };
                             open_new_tab(state, loc, None);
+                        } else if cds.dwData == COPYDATA_MOVED_TAB {
+                            let Some(mut moved) = MovedTab::from_text(&target) else {
+                                return LRESULT(0);
+                            };
+                            load_tab_contents(&mut moved.tab, state.show_hidden);
+                            add_tab(state, moved.finish());
+                            sync_active_search(state);
                         }
                         true
                     } else {
@@ -2756,6 +3069,7 @@ unsafe extern "system" fn wnd_proc(
                             rebuild_filtered_indices(tab);
                             sync_active_search(state);
                         }
+                        sync_suggestions(state);
                     }
                 }
             }
@@ -2769,6 +3083,18 @@ unsafe extern "system" fn wnd_proc(
             let is_ctrl = ctrl_down();
             let is_shift = shift_down();
             let is_alt = alt_down();
+            if vk == VK_ESCAPE.0 {
+                let drag = STATE.lock().as_mut().and_then(|state| {
+                    let drag = state.tab_drag.take().filter(|drag| drag.is_moving)?;
+                    state.status_note = None;
+                    Some(drag)
+                });
+                if drag.is_some() {
+                    let _ = ReleaseCapture();
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+            }
             let mut destroy_win = false;
             let mut need_watcher_sync = false;
             let mut zoom_changed = false;
@@ -2777,7 +3103,7 @@ unsafe extern "system" fn wnd_proc(
             let mut deferred_new_folder: Option<String> = None;
             let mut deferred_undo: Option<UndoRecord> = None;
             let mut deferred_redo: Option<UndoRecord> = None;
-            let mut deferred_preview: Option<(u64, FileEntry)> = None;
+            let mut deferred_preview: Option<(u64, FileEntry, usize)> = None;
             let mut clip_copy: Option<(Vec<String>, bool)> = None;
             let mut do_paste_dest: Option<String> = None;
             let mut do_del: Option<(Vec<String>, bool)> = None;
@@ -2812,6 +3138,16 @@ unsafe extern "system" fn wnd_proc(
                                 }
                                 if state.tab().location != prev_loc {
                                     need_watcher_sync = true;
+                                }
+                            }
+                            x if (x == VK_DOWN.0 || x == VK_UP.0) && state.focus == TextFocus::AddressEdit => {
+                                if let Some(text) = state.suggestions.step(x == VK_DOWN.0) {
+                                    set_address_text(state, text);
+                                }
+                            }
+                            x if x == VK_TAB.0 && state.focus == TextFocus::AddressEdit => {
+                                if let Some(text) = state.suggestions.complete() {
+                                    set_address_text(state, text);
                                 }
                             }
                             x if x == VK_LEFT.0 => {
@@ -2880,6 +3216,7 @@ unsafe extern "system" fn wnd_proc(
                             _ => {}
                         }
                         sync_active_search(state);
+                        sync_suggestions(state);
                     } else if state.preview.open {
                         match vk {
                             x if x == VK_ESCAPE.0 || x == VK_SPACE.0 => {
@@ -2887,10 +3224,10 @@ unsafe extern "system" fn wnd_proc(
                                 state.preview.data = None;
                             }
                             x if x == VK_NEXT.0 => {
-                                state.preview.scroll_y = state.preview.scroll_y.saturating_add(160);
+                                scroll_preview(state, 160);
                             }
                             x if x == VK_PRIOR.0 => {
-                                state.preview.scroll_y = (state.preview.scroll_y - 160).max(0);
+                                scroll_preview(state, -160);
                             }
                             x if x == VK_DOWN.0
                                 || x == VK_UP.0
@@ -3055,6 +3392,9 @@ unsafe extern "system" fn wnd_proc(
                                     state.status_note = Some("No closed tabs to reopen".to_string());
                                 }
                             }
+                            x if is_ctrl && !is_shift && x == b'N' as u16 => {
+                                let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(CMD_NEW_WINDOW), LPARAM(0));
+                            }
                             x if is_ctrl && x == b'T' as u16 => {
                                 open_new_tab(state, Location::ThisPc, None);
                                 need_watcher_sync = true;
@@ -3075,10 +3415,7 @@ unsafe extern "system" fn wnd_proc(
                                 state.panes.switch_active_pane();
                             }
                             x if (is_ctrl && x == b'L' as u16) || (is_alt && x == b'D' as u16) => {
-                                state.focus = TextFocus::AddressEdit;
-                                state.edit_buf = state.tab().location.address_text();
-                                state.edit_cursor = state.edit_buf.chars().count();
-                                state.edit_select_all = true;
+                                edit_address(state);
                             }
                             x if is_ctrl && x == b'F' as u16 => {
                                 state.focus = TextFocus::FilterInput;
@@ -3123,6 +3460,9 @@ unsafe extern "system" fn wnd_proc(
                                         do_del = Some((p, is_shift));
                                     }
                                 }
+                            }
+                            x if is_alt && x == VK_RETURN.0 => {
+                                let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(CMD_PROPERTIES), LPARAM(0));
                             }
                             x if x == VK_RETURN.0 && state.tab().location == Location::ThisPc => {
                                 let pane = state.active_pane_idx();
@@ -3215,8 +3555,8 @@ unsafe extern "system" fn wnd_proc(
             if let Some(rec) = deferred_redo {
                 spawn_redo_action(hwnd, rec);
             }
-            if let Some((req_id, entry)) = deferred_preview {
-                spawn_preview_load(hwnd, req_id, entry);
+            if let Some((req_id, entry, page)) = deferred_preview {
+                spawn_preview_load(hwnd, req_id, entry, page);
             }
             if let Some(txt) = text_clip_copy {
                 copy_text_to_clipboard(hwnd, &txt);
@@ -3247,6 +3587,7 @@ unsafe extern "system" fn wnd_proc(
                                 rebuild_filtered_indices(tab);
                                 sync_active_search(state);
                             }
+                            sync_suggestions(state);
                         }
                     }
                 }
@@ -3309,6 +3650,7 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let lbtn_down = (wparam.0 & (MK_LBUTTON.0 as usize)) != 0;
+            let rbtn_down = (wparam.0 & (MK_RBUTTON.0 as usize)) != 0;
             let mut drag_paths: Option<Vec<String>> = None;
             let mut need_set_cap = false;
             let mut need_paint = false;
@@ -3316,7 +3658,20 @@ unsafe extern "system" fn wnd_proc(
             {
                 let mut guard = STATE.lock();
                 if let Some(state) = guard.as_mut() {
-                    if state.dragging_splitter {
+                    if let Some(mut drag) = state.tab_drag.take() {
+                        let far = (x - drag.start.0).abs().max((y - drag.start.1).abs()) >= 5;
+                        if lbtn_down && far && !drag.is_moving {
+                            drag.is_moving = true;
+                            need_set_cap = true;
+                        }
+                        if lbtn_down {
+                            if drag.is_moving {
+                                drag_tab(state, &mut drag, x, y);
+                                need_paint = true;
+                            }
+                            state.tab_drag = Some(drag);
+                        }
+                    } else if state.dragging_splitter {
                         let mut client = RECT::default();
                         let _ = GetClientRect(hwnd, &mut client);
                         let width = (client.right - client.left).max(1) as f32;
@@ -3393,6 +3748,19 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                     } else {
+                        if !rbtn_down {
+                            state.right_drag_candidate = None;
+                        } else if let Some((sx, sy, pane, row)) = state.right_drag_candidate {
+                            if (x - sx).abs().max((y - sy).abs()) >= 6 {
+                                state.right_drag_candidate = None;
+                                state.panes.set_active_pane(pane);
+                                if !state.tab().selected.contains(&row) {
+                                    select_single(state.tab_mut(), row);
+                                }
+                                let paths = collect_selected_paths(state);
+                                drag_paths = (!paths.is_empty()).then_some(paths);
+                            }
+                        }
                         if lbtn_down {
                             if let Some((sx, sy, qi, _)) = state.sidebar_drag_candidate {
                                 if (x - sx).abs().max((y - sy).abs()) >= 5 {
@@ -3445,7 +3813,8 @@ unsafe extern "system" fn wnd_proc(
                 let _ = InvalidateRect(hwnd, None, false);
             }
             if let Some(paths) = drag_paths {
-                let eff = start_drag_drop(&paths);
+                let button = if lbtn_down { MK_LBUTTON } else { MK_RBUTTON };
+                let eff = start_drag_drop(&paths, button);
                 {
                     let mut guard = STATE.lock();
                     if let Some(state) = guard.as_mut() {
@@ -3487,6 +3856,7 @@ unsafe extern "system" fn wnd_proc(
                     state.dragging_scrollbar = None;
                     state.dragging_splitter = false;
                     state.dragging_column = None;
+                    state.tab_drag = None;
                     let had_marquee = state.marquee.take().is_some();
                     let had_sb_drag = state.sidebar_drag_candidate.is_some()
                         || state.sidebar_dragging_idx.is_some()
@@ -3508,9 +3878,20 @@ unsafe extern "system" fn wnd_proc(
             let mut release_cap = false;
             let mut need_watcher_sync = false;
             let mut changed = false;
+            let mut tab_out = None;
             {
                 let mut guard = STATE.lock();
                 if let Some(state) = guard.as_mut() {
+                    if let Some(drag) = state.tab_drag.take().filter(|drag| drag.is_moving) {
+                        release_cap = true;
+                        changed = true;
+                        if drag.is_out {
+                            state.status_note = None;
+                            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                            tab_out = Some((drag.index, POINT { x, y }));
+                        }
+                    }
                     if state.dragging_scrollbar.is_some() || state.dragging_splitter {
                         state.dragging_scrollbar = None;
                         state.dragging_splitter = false;
@@ -3550,6 +3931,13 @@ unsafe extern "system" fn wnd_proc(
             if release_cap {
                 let _ = ReleaseCapture();
             }
+            if let Some((index, at)) = tab_out {
+                if move_tab_out(hwnd, index, at) {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+                need_watcher_sync = true;
+            }
             if need_watcher_sync {
                 sync_watcher();
             }
@@ -3573,7 +3961,7 @@ unsafe extern "system" fn wnd_proc(
             let mut deferred_extract: Option<(Vec<String>, bool)> = None;
             let mut deferred_undo: Option<UndoRecord> = None;
             let mut deferred_redo: Option<UndoRecord> = None;
-            let deferred_preview: Option<(u64, FileEntry)> = None;
+            let deferred_preview: Option<(u64, FileEntry, usize)> = None;
             let open_term_dir: Option<String> = None;
             let mut open_sort_menu: Option<(RECT, SortField, SortOrder, GroupBy)> = None;
             let mut open_view_menu: Option<(RECT, ViewMode, bool, bool, bool)> = None;
@@ -3636,7 +4024,23 @@ unsafe extern "system" fn wnd_proc(
                                 state.preview.data = None;
                             }
                             HitAction::PreviewModal => {}
+                            HitAction::VideoPlay => {
+                                with_video(VideoPlayer::play_or_pause);
+                            }
+                            HitAction::VideoSeek => {
+                                if let Some(place) = state.preview.video_place {
+                                    let width = (place.right - place.left).max(1);
+                                    let part = f64::from(x - place.left) / f64::from(width);
+                                    with_video(|video| video.go_to(part));
+                                }
+                            }
                             HitAction::TabSelect(i) => {
+                                state.tab_drag = Some(TabDrag {
+                                    start: (x, y),
+                                    index: i,
+                                    is_moving: false,
+                                    is_out: false,
+                                });
                                 state.panes.active_mut().active_tab = i;
                                 state.focus = TextFocus::None;
                                 need_watcher_sync = true;
@@ -3677,10 +4081,13 @@ unsafe extern "system" fn wnd_proc(
                                 need_watcher_sync = true;
                             }
                             HitAction::AddressBox => {
-                                state.focus = TextFocus::AddressEdit;
-                                state.edit_buf = state.tab().location.address_text();
-                                state.edit_cursor = state.edit_buf.chars().count();
-                                state.edit_select_all = true;
+                                edit_address(state);
+                            }
+                            HitAction::Suggestion(i) => {
+                                if let Some(path) = state.suggestions.shown().get(i).cloned() {
+                                    navigate_active_tab(state, Location::Dir(path));
+                                    need_watcher_sync = true;
+                                }
                             }
                             HitAction::SearchBox => {
                                 state.focus = TextFocus::FilterInput;
@@ -3997,8 +4404,8 @@ unsafe extern "system" fn wnd_proc(
             if let Some(rec) = deferred_redo {
                 spawn_redo_action(hwnd, rec);
             }
-            if let Some((req_id, entry)) = deferred_preview {
-                spawn_preview_load(hwnd, req_id, entry);
+            if let Some((req_id, entry, page)) = deferred_preview {
+                spawn_preview_load(hwnd, req_id, entry, page);
             }
             if let Some((paths, is_cut)) = clip_copy {
                 let res = clipboard_set_files(hwnd, &paths, is_cut);
@@ -4141,13 +4548,7 @@ unsafe extern "system" fn wnd_proc(
                     if state.preview.open {
                         match action {
                             WheelAction::ScrollY(step) => {
-                                let next_s = (state.preview.scroll_y + step).max(0);
-                                if next_s != state.preview.scroll_y {
-                                    state.preview.scroll_y = next_s;
-                                    (true, false)
-                                } else {
-                                    (false, false)
-                                }
+                                (scroll_preview(state, step), false)
                             }
                             _ => (false, false),
                         }
@@ -4383,11 +4784,7 @@ unsafe extern "system" fn wnd_proc(
                     };
                     if state.preview.open {
                         if let GestureAction::ScrollY(step) = act {
-                            let next_s = (state.preview.scroll_y + step).max(0);
-                            if next_s != state.preview.scroll_y {
-                                state.preview.scroll_y = next_s;
-                                need_paint = true;
-                            }
+                            need_paint |= scroll_preview(state, step);
                         }
                     } else if state.theme_picker_open {
                         if let GestureAction::ScrollY(step) = act {
@@ -4456,6 +4853,22 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+        }
+        WM_RBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if let Some(state) = STATE.lock().as_mut() {
+                let hit = hit_test(&state.hitboxes, x, y).map(|i| state.hitboxes[i].action.clone());
+                state.right_drag_candidate = match hit {
+                    Some(HitAction::ListRow(pane, row))
+                        if matches!(state.panes.panes[pane].tab().location, Location::Dir(_)) =>
+                    {
+                        Some((x, y, pane, row))
+                    }
+                    _ => None,
+                };
+            }
+            LRESULT(0)
         }
         WM_RBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -4664,14 +5077,15 @@ unsafe extern "system" fn wnd_proc(
             let mut deferred_new_folder: Option<String> = None;
             let mut deferred_extract: Option<(Vec<String>, bool)> = None;
             let mut deferred_compress: Option<(String, Vec<String>, bool, ArchiveFormat)> = None;
-            let mut deferred_preview: Option<(u64, FileEntry)> = None;
+            let mut deferred_preview: Option<(u64, FileEntry, usize)> = None;
             let mut need_watcher_sync = false;
             let mut need_refresh_all = false;
             let mut do_empty_recycle_bin = false;
             let mut do_restore_selected: Option<Vec<String>> = None;
             let mut do_restore_all = false;
             let mut open_term_dir: Option<String> = None;
-            let mut open_prop_path: Option<String> = None;
+            let mut properties_of: Vec<String> = Vec::new();
+            let mut window_beside: Option<Location> = None;
             let mut copy_path_str: Option<String> = None;
             let mut clip_copy: Option<(Vec<String>, bool)> = None;
             let mut do_paste_dest: Option<String> = None;
@@ -4797,13 +5211,14 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                         CMD_PROPERTIES => {
-                            open_prop_path = selected_entries(state.tab())
-                                .first()
-                                .map(|e| e.path.clone())
-                                .or_else(|| match &state.tab().location {
-                                    Location::Dir(d) => Some(d.clone()),
-                                    Location::ThisPc | Location::RecycleBin => None,
-                                });
+                            properties_of = collect_selected_paths(state);
+                            match &state.tab().location {
+                                Location::Dir(d) if properties_of.is_empty() => {
+                                    properties_of.push(d.clone());
+                                }
+                                Location::Dir(_) => {}
+                                Location::ThisPc | Location::RecycleBin => properties_of.truncate(1),
+                            }
                         }
                         CMD_REFRESH => refresh_active_tab(state),
                         CMD_SORT_NAME | CMD_SORT_MODIFIED | CMD_SORT_TAKEN | CMD_SORT_TYPE | CMD_SORT_SIZE => {
@@ -4927,6 +5342,7 @@ unsafe extern "system" fn wnd_proc(
                                 Location::ThisPc | Location::RecycleBin => "C:\\".to_string(),
                             });
                         }
+                        CMD_NEW_WINDOW => window_beside = Some(state.tab().location.clone()),
                         CMD_MORE_THEMES => toggle_theme_picker(state),
                         CMD_RECYCLE_OPEN => {
                             navigate_active_tab(state, Location::RecycleBin);
@@ -5092,8 +5508,8 @@ unsafe extern "system" fn wnd_proc(
             if let Some((dir, paths, single_is_dir, fmt)) = deferred_compress {
                 spawn_compress_paths(hwnd, dir, paths, single_is_dir, fmt);
             }
-            if let Some((req_id, entry)) = deferred_preview {
-                spawn_preview_load(hwnd, req_id, entry);
+            if let Some((req_id, entry, page)) = deferred_preview {
+                spawn_preview_load(hwnd, req_id, entry, page);
             }
             if let Some(txt) = copy_path_str {
                 copy_text_to_clipboard(hwnd, &txt);
@@ -5146,8 +5562,11 @@ unsafe extern "system" fn wnd_proc(
             if let Some(d) = open_term_dir {
                 open_terminal_async(d);
             }
-            if let Some(p) = open_prop_path {
-                open_properties_async(hwnd, p);
+            if !properties_of.is_empty() {
+                show_properties(hwnd, properties_of);
+            }
+            if let Some(location) = window_beside {
+                open_window_beside(hwnd, &location);
             }
             if let Some((paths, dir_opt, pt_opt)) = more_options_target {
                 if shell_menu::show_shell_context_menu(
@@ -5230,13 +5649,22 @@ unsafe extern "system" fn wnd_proc(
                 };
                 match dest_opt {
                     Some(DropTarget::CopyMoveToDir(dest)) => {
-                        spawn_drop_files(
-                            hwnd,
-                            dest,
-                            payload.files,
-                            payload.ctrl_held,
-                            payload.shift_held,
-                        );
+                        let picked = if payload.by_right {
+                            let _ = InvalidateRect(hwnd, None, false);
+                            let at = POINT { x: payload.screen_x, y: payload.screen_y };
+                            Some(show_drop_menu(hwnd, at).unwrap_or(0))
+                        } else {
+                            None
+                        };
+                        let (ctrl, shift) = match picked {
+                            Some(id) => (id == CMD_DROP_COPY, id == CMD_DROP_MOVE),
+                            None => (payload.ctrl_held, payload.shift_held),
+                        };
+                        if picked == Some(CMD_DROP_SHORTCUT) {
+                            spawn_create_shortcuts(hwnd, dest, payload.files);
+                        } else if picked.is_none() || ctrl || shift {
+                            spawn_drop_files(hwnd, dest, payload.files, ctrl, shift);
+                        }
                     }
                     Some(DropTarget::PinToQuickAccess) => {
                         let dirs: Vec<String> = payload
@@ -5285,11 +5713,13 @@ unsafe extern "system" fn wnd_proc(
             paint_explorer_d2d(hwnd);
             let _ = ValidateRect(hwnd, None);
             let _ = EndPaint(hwnd, &ps);
+            sync_video(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
             save_window_state_now(hwnd);
             unregister_drop_target(hwnd);
+            VIDEO.with(|cell| cell.try_borrow_mut().ok().and_then(|mut video| video.take()));
             WATCHER.with(|cell| {
                 if let Some(mgr) = cell.borrow_mut().as_mut() {
                     mgr.stop_all();
@@ -5313,6 +5743,9 @@ unsafe extern "system" fn wnd_proc(
             if (wparam.0 & 0xFFFF) != 0 {
                 spawn_frequent_load(hwnd);
                 spawn_downloads_load(hwnd);
+                if let Some(state) = STATE.lock().as_mut() {
+                    load_shared_settings(state);
+                }
                 let _ = InvalidateRect(hwnd, None, false);
             } else {
                 schedule_mem_trim(hwnd);
@@ -5320,6 +5753,12 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_TIMER => {
+            if wparam.0 == TIMER_VIDEO {
+                if with_video(VideoPlayer::is_playing) == Some(true) {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                return LRESULT(0);
+            }
             if wparam.0 == TIMER_MEM_TRIM {
                 let _ = KillTimer(hwnd, TIMER_MEM_TRIM);
                 trim_working_set();
@@ -5361,6 +5800,12 @@ unsafe extern "system" fn wnd_proc(
 }
 
 unsafe fn show_explorer_menu(hwnd: HWND, pt: POINT, align: MenuAlign, items: &[MenuItem]) {
+    if let Some(id) = pick_from_menu(hwnd, pt, align, items) {
+        let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(id), LPARAM(0));
+    }
+}
+
+unsafe fn pick_from_menu(hwnd: HWND, pt: POINT, align: MenuAlign, items: &[MenuItem]) -> Option<usize> {
     let preset = {
         let guard = STATE.lock();
         guard.as_ref().map(|s| s.theme_preset).unwrap_or_default()
@@ -5368,9 +5813,19 @@ unsafe fn show_explorer_menu(hwnd: HWND, pt: POINT, align: MenuAlign, items: &[M
     let sys_mode = theme::win::read_system_theme_mode();
     let accent = theme::win::read_dwm_accent_color();
     let _ = SetForegroundWindow(hwnd);
-    if let Some(id) = show_popup_menu(hwnd, pt, align, preset, sys_mode, accent, items) {
-        let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(id), LPARAM(0));
-    }
+    show_popup_menu(hwnd, pt, align, preset, sys_mode, accent, items)
+}
+
+/// Asks what to do with files that were dragged with the right button.
+unsafe fn show_drop_menu(hwnd: HWND, pt: POINT) -> Option<usize> {
+    let items = [
+        MenuItem::action(CMD_DROP_COPY, "Copy here").with_glyph("\u{E8C8}"),
+        MenuItem::action(CMD_DROP_MOVE, "Move here").with_glyph("\u{E8DE}"),
+        MenuItem::action(CMD_DROP_SHORTCUT, "Create shortcuts here").with_glyph("\u{E71B}"),
+        MenuItem::separator(),
+        MenuItem::action(0, "Cancel").with_glyph("\u{E711}"),
+    ];
+    pick_from_menu(hwnd, pt, MenuAlign::TopLeft, &items)
 }
 
 unsafe fn show_sort_menu(
@@ -5482,6 +5937,13 @@ unsafe fn show_more_menu(
     restore_session: bool,
 ) {
     let items = [
+        MenuItem::action(
+            CMD_NEW_WINDOW,
+            &win_lite_core::i18n::tr("exp.new_window", "New window"),
+        )
+        .with_glyph("\u{E8A7}")
+        .with_shortcut("Ctrl+N"),
+        MenuItem::separator(),
         MenuItem::action(
             CMD_VIEW_PREVIEW,
             &win_lite_core::i18n::tr("exp.preview_pane", "Preview pane"),
@@ -5801,7 +6263,10 @@ struct PaintSnapshot {
     marquee: Option<(usize, i32, i32, i32, i32)>,
     focus: TextFocus,
     edit_buf: String,
+    edit_cursor: usize,
     edit_select_all: bool,
+    /// Folders under the address bar, and the picked one.
+    suggestions: (Vec<String>, Option<usize>),
     rename_target_path: Option<String>,
     rename_locked_ext: Option<String>,
     drives: Vec<DriveInfo>,
@@ -7145,6 +7610,14 @@ fn paint_pane(
     (layout, clamped_scroll)
 }
 
+/// What the painted preview allows.
+#[derive(Default)]
+struct PreviewLayout {
+    scroll_y: i32,
+    most_scroll: i32,
+    video_place: Option<RECT>,
+}
+
 fn paint_preview_overlay(
     r: &mut D2dRenderer,
     pal: &ExplorerPalette,
@@ -7153,7 +7626,8 @@ fn paint_preview_overlay(
     height: f32,
     scale: f32,
     new_hitboxes: &mut Vec<HitRect>,
-) -> i32 {
+) -> PreviewLayout {
+    let col_accent = to_color_f(pal.accent);
     let col_backdrop = to_color_f(pal.modal_backdrop);
     let col_modal_top = to_color_f(pal.modal_top);
     let col_modal_bot = to_color_f(pal.modal_bot);
@@ -7170,6 +7644,8 @@ fn paint_preview_overlay(
     let col_muted = to_color_f(pal.muted);
 
     let mut clamped_scroll = snap.preview.scroll_y.max(0);
+    let mut most_scroll = 0;
+    let mut video_place = None;
 
     r.fill_rect(RectF::new(0.0, 0.0, width, height), col_backdrop);
     new_hitboxes.push(HitRect {
@@ -7259,7 +7735,7 @@ fn paint_preview_overlay(
             col_muted,
             false,
         );
-        return 0;
+        return PreviewLayout::default();
     };
 
     r.draw_text(
@@ -7272,12 +7748,14 @@ fn paint_preview_overlay(
         true,
     );
     let hint = if data.text_truncated {
-        "Truncated at 64 KB  •  Space / Esc"
+        "Truncated at 64 KB  •  Space / Esc".to_string()
+    } else if data.pages > 1 {
+        format!("Page {} of {}  •  Space / Esc", data.page + 1, data.pages)
     } else {
-        "Space / Esc"
+        "Space / Esc".to_string()
     };
     r.draw_text(
-        hint,
+        &hint,
         RectF::new(close_rc.x - pxf(190.0, scale), modal_rc.y, pxf(180.0, scale), hdr_h),
         pxf(11.5, scale),
         FontKind::Regular,
@@ -7309,6 +7787,7 @@ fn paint_preview_overlay(
                 let est_h = (est_lines as f32 + 2.0) * line_h;
                 let max_scroll = (est_h - body_rc.h).max(0.0).round() as i32;
                 clamped_scroll = clamped_scroll.min(max_scroll);
+                most_scroll = max_scroll;
 
                 r.push_clip(body_rc);
                 let text_rc = RectF::new(
@@ -7337,7 +7816,47 @@ fn paint_preview_overlay(
                 );
             }
         }
-        PreviewKind::Directory | PreviewKind::Binary => {
+        PreviewKind::Document => {
+            if let Some(image) = data.image.as_ref() {
+                let page_h = body_rc.w * image.height as f32 / image.width.max(1) as f32;
+                most_scroll = (page_h - body_rc.h).max(0.0).round() as i32;
+                clamped_scroll = clamped_scroll.min(most_scroll);
+                let page_rc = RectF::new(body_rc.x, body_rc.y - clamped_scroll as f32, body_rc.w, page_h);
+                r.push_clip(body_rc);
+                draw_thumb_fit_d2d(r, Some((data.bitmap_key.clone(), Arc::clone(image))), page_rc);
+                r.pop_clip();
+            }
+        }
+        PreviewKind::Video if !snap.preview.video_failed => {
+            clamped_scroll = 0;
+            let bar_h = pxf(26.0, scale);
+            let play_rc = RectF::new(body_rc.x, body_rc.y, body_rc.w, (body_rc.h - bar_h).max(1.0));
+            let bar_rc = RectF::new(body_rc.x, play_rc.y + play_rc.h, body_rc.w, bar_h);
+            let (at, all) = with_video(VideoPlayer::time).unwrap_or_default();
+            let is_playing = with_video(VideoPlayer::is_playing).unwrap_or(true);
+            let line = RectF::new(bar_rc.x, bar_rc.y + pxf(6.0, scale), bar_rc.w, pxf(3.0, scale));
+            let played = if all > 0.0 { (at / all).clamp(0.0, 1.0) as f32 } else { 0.0 };
+            r.fill_rounded_rect(line, line.h * 0.5, col_hover);
+            r.fill_rounded_rect(RectF::new(line.x, line.y, line.w * played, line.h), line.h * 0.5, col_accent);
+            r.draw_text(
+                &format!(
+                    "{} / {}   •   Click to {}",
+                    clock(at as u64),
+                    clock(all.round() as u64),
+                    if is_playing { "pause" } else { "play" }
+                ),
+                RectF::new(bar_rc.x, line.y + line.h, bar_rc.w, bar_rc.h - pxf(9.0, scale)),
+                pxf(11.5, scale),
+                FontKind::Regular,
+                Align::Left,
+                col_muted,
+                true,
+            );
+            new_hitboxes.push(HitRect { rect: play_rc.to_rect(), action: HitAction::VideoPlay });
+            new_hitboxes.push(HitRect { rect: bar_rc.to_rect(), action: HitAction::VideoSeek });
+            video_place = Some(play_rc.to_rect());
+        }
+        PreviewKind::Directory | PreviewKind::Binary | PreviewKind::Video => {
             clamped_scroll = 0;
             let img_rc = RectF::new(
                 body_rc.x,
@@ -7351,7 +7870,10 @@ fn paint_preview_overlay(
             let msg = data
                 .text
                 .as_deref()
-                .unwrap_or("Binary or unsupported format — metadata shown below.");
+                .unwrap_or(match data.kind {
+                    PreviewKind::Video => "Windows cannot play this video.",
+                    _ => "Binary or unsupported format — metadata shown below.",
+                });
             r.draw_text(
                 msg,
                 RectF::new(body_rc.x, img_rc.y + img_rc.h + pxf(8.0, scale), body_rc.w, pxf(36.0, scale)),
@@ -7385,7 +7907,7 @@ fn paint_preview_overlay(
         col_muted,
         true,
     );
-    clamped_scroll
+    PreviewLayout { scroll_y: clamped_scroll, most_scroll, video_place }
 }
 
 fn rect_intersection(a: RectF, b: RectF) -> Option<RectF> {
@@ -7783,6 +8305,12 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
                 .map(|m| (m.pane, m.anchor_x, m.anchor_content_y, m.curr_x, m.curr_content_y)),
             focus: state.focus,
             edit_buf: state.edit_buf.clone(),
+            edit_cursor: state.edit_cursor,
+            suggestions: if state.focus == TextFocus::AddressEdit {
+                (state.suggestions.shown().to_vec(), state.suggestions.picked())
+            } else {
+                Default::default()
+            },
             edit_select_all: state.edit_select_all,
             rename_target_path: state.rename_target_path.clone(),
             rename_locked_ext: state.rename_locked_ext.clone(),
@@ -7822,7 +8350,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
     let mut new_hitboxes: Vec<HitRect> = Vec::with_capacity(128);
     let mut new_layouts = [PaneLayoutInfo::default(), PaneLayoutInfo::default()];
     let mut clamped_scrolls = [snap.panes[0].scroll_y, snap.panes[1].scroll_y];
-    let mut clamped_preview_scroll = snap.preview.scroll_y;
+    let mut preview_layout = PreviewLayout::default();
     let mut clamped_theme_scroll = snap.theme_picker_scroll;
     let mut sb_rect_out = RECT::default();
     let mut sb_content_h_out = 0i32;
@@ -8073,7 +8601,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             if snap.edit_select_all && !snap.edit_buf.is_empty() {
                 r.fill_rounded_rect(inner, pxf(6.0, scale), col_accent.with_alpha(0.24));
             }
-            let disp = format!("{}|", snap.edit_buf);
+            let disp = with_caret(&snap.edit_buf, snap.edit_cursor);
             r.draw_text(
                 &disp,
                 RectF::new(addr_rc.x + pxf(14.0, scale), addr_rc.y, addr_rc.w - pxf(28.0, scale), addr_rc.h),
@@ -8157,7 +8685,7 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             search_rc.h,
         );
         if snap.focus == TextFocus::FilterInput {
-            let disp = format!("{}|", snap.edit_buf);
+            let disp = with_caret(&snap.edit_buf, snap.edit_cursor);
             r.draw_text(&disp, s_txt_rc, pxf(12.5, scale), FontKind::Regular, Align::Left, col_text, true);
         } else if !snap.filter_text.is_empty() {
             r.draw_text(&snap.filter_text, s_txt_rc, pxf(12.5, scale), FontKind::Regular, Align::Left, col_text, true);
@@ -9274,9 +9802,50 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             true,
         );
 
+        // Folders that match the typed address
+        let (paths, picked) = &snap.suggestions;
+        if !paths.is_empty() {
+            let row_h = pxf(28.0, scale);
+            let gap = pxf(5.0, scale);
+            let list_rc = RectF::new(
+                addr_rc.x,
+                addr_rc.y + addr_rc.h + pxf(4.0, scale),
+                addr_rc.w,
+                row_h * paths.len() as f32 + gap * 2.0,
+            );
+            let radius = pxf(10.0, scale);
+            r.fill_rounded_rect(list_rc, radius, to_color_f(pal.modal_bot).with_alpha(1.0));
+            r.stroke_rounded_rect(list_rc.inset(0.5, 0.5), radius, col_rim_top, 1.0);
+            for (i, path) in paths.iter().enumerate() {
+                let row = RectF::new(
+                    list_rc.x + gap,
+                    list_rc.y + gap + row_h * i as f32,
+                    list_rc.w - gap * 2.0,
+                    row_h,
+                );
+                if *picked == Some(i) || snap.prev_hover == Some(new_hitboxes.len()) {
+                    r.fill_rounded_rect(row, pxf(7.0, scale), col_hover);
+                }
+                new_hitboxes.push(HitRect {
+                    rect: row.to_rect(),
+                    action: HitAction::Suggestion(i),
+                });
+                draw_icon_d2d(
+                    r,
+                    snap.icons.get_or_queue_folder(16),
+                    RectF::new(row.x + pxf(8.0, scale), row.y + (row.h - icon16) * 0.5, icon16, icon16),
+                );
+                let left = pxf(32.0, scale);
+                let text_rc = RectF::new(row.x + left, row.y, row.w - left - gap, row.h);
+                // The start of the path is already in the address bar.
+                let name = path.rsplit('\\').next().unwrap_or(path);
+                r.draw_text(name, text_rc, pxf(12.5, scale), FontKind::Regular, Align::Left, col_text, true);
+            }
+        }
+
         // 7. QuickLook Preview Overlay
         if snap.preview.open {
-            clamped_preview_scroll =
+            preview_layout =
                 paint_preview_overlay(r, &pal, &snap, width, height, scale, &mut new_hitboxes);
         }
 
@@ -9317,7 +9886,9 @@ unsafe fn paint_explorer_d2d(hwnd: HWND) {
             state.panes.panes[1].tab_mut().scroll_y = clamped_scrolls[1];
         }
         if state.preview.open {
-            state.preview.scroll_y = clamped_preview_scroll;
+            state.preview.scroll_y = preview_layout.scroll_y;
+            state.preview.most_scroll = preview_layout.most_scroll;
+            state.preview.video_place = preview_layout.video_place;
         }
         if state.theme_picker_open {
             state.theme_picker_scroll = clamped_theme_scroll;

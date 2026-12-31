@@ -39,7 +39,7 @@ use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    COPYDATASTRUCT, CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -53,19 +53,21 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, REG_SZ, REG_VALUE_TYPE,
 };
-use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::SystemServices::{
+    MK_CONTROL, MK_LBUTTON, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, SHCreateShellItemArrayFromIDLists,
-    DragQueryFileW, IShellFolder, SHBindToParent, SHCreateDataObject, SHGetFileInfoW,
+    BHID_DataObject, BHID_SFUIObject, CFSTR_FILEDESCRIPTORW, IShellItem, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
+    DragQueryFileW, IShellFolder, SHBindToParent, SHCreateDataObject, SHGetFileInfoW, SHMultiFileProperties,
     SHParseDisplayName, ShellExecuteExW, ShellExecuteW, DROPFILES, HDROP, SEE_MASK_INVOKEIDLIST,
     SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
     SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, LoadIconW, LoadImageW,
+    AllowSetForegroundWindow, DestroyIcon, GetIconInfo, GetWindowThreadProcessId, LoadIconW, LoadImageW,
     PostMessageW, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTCOLOR, SW_SHOWNORMAL, WM_APP,
+    LR_DEFAULTCOLOR, SW_SHOWNORMAL, SendMessageW, WM_APP, WM_COPYDATA,
 };
 
 const CF_UNICODETEXT_ID: u32 = 13;
@@ -82,6 +84,8 @@ pub struct DropPayload {
     pub screen_y: i32,
     pub ctrl_held: bool,
     pub shift_held: bool,
+    /// Dragged with the right button: ask what to do.
+    pub by_right: bool,
 }
 
 pub struct OpDonePayload {
@@ -1129,14 +1133,23 @@ pub fn shell_open(hwnd: HWND, file: &str, params: Option<&str>) {
     }
 }
 
-pub fn open_properties_async(hwnd: HWND, path: String) {
+fn open_properties_async(hwnd: HWND, path: String) {
     let hwnd_raw = hwnd.0 as isize;
     std::thread::spawn(move || {
         open_properties(HWND(hwnd_raw as *mut _), &path);
     });
 }
 
-pub fn open_properties(hwnd: HWND, path: &str) {
+/// Shows one Properties window for all the files.
+pub fn show_properties(hwnd: HWND, mut paths: Vec<String>) {
+    if paths.len() == 1 {
+        open_properties_async(hwnd, paths.remove(0));
+    } else if let Some(files) = files_data_object(&paths) {
+        let _ = unsafe { SHMultiFileProperties(&files, 0) };
+    }
+}
+
+fn open_properties(hwnd: HWND, path: &str) {
     let verb_w = to_wide("properties");
     let file_w = to_wide(path);
     let mut sei: SHELLEXECUTEINFOW = unsafe { zeroed() };
@@ -1149,6 +1162,41 @@ pub fn open_properties(hwnd: HWND, path: &str) {
     unsafe {
         let _ = ShellExecuteExW(&mut sei);
     }
+}
+
+/// Hands a path to an open window. False if that window was not ready.
+pub fn send_path(window: HWND, kind: usize, path: &str) -> bool {
+    let data = COPYDATASTRUCT {
+        dwData: kind,
+        cbData: path.len() as u32,
+        lpData: path.as_ptr() as *mut _,
+    };
+    unsafe {
+        // Only the program the user just used may pass on the focus.
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        let _ = AllowSetForegroundWindow(pid);
+        let data = LPARAM(&data as *const _ as isize);
+        SendMessageW(window, WM_COPYDATA, WPARAM(0), data).0 != 0
+    }
+}
+
+/// Opens a new window with its tabs under `at`, on This PC if there is no folder. It takes over
+/// `moved_tab`, which is text from `moved_tab::to_text`.
+pub fn open_new_window(folder: Option<&str>, at: POINT, moved_tab: Option<String>) -> std::io::Result<()> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.args(["--new-window", "--no-session", "--at", &format!("{},{}", at.x, at.y)]);
+    let Some(moved_tab) = moved_tab else {
+        return command.args(folder).spawn().map(drop);
+    };
+    // A long selection does not fit on a command line.
+    command.arg("--moved-tab").args(folder).stdin(std::process::Stdio::piped());
+    let input = command.spawn()?.stdin.take();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        input.map(|mut input| input.write_all(moved_tab.as_bytes()))
+    });
+    Ok(())
 }
 
 pub fn open_terminal_async(dir: String) {
@@ -1218,18 +1266,59 @@ impl Drop for OwnedPidlList {
 
 /// Tells what a drop at a screen point would do: sources, Ctrl held, Shift held.
 pub type DropEffectAt = fn(HWND, POINT, &[String], bool, bool) -> DROPEFFECT;
+/// The folder that a drop at a screen point goes to.
+pub type FolderAt = fn(HWND, POINT) -> Option<String>;
 
 #[implement(IDropTarget)]
 struct ExplorerDropTarget {
     hwnd: HWND,
     effect_at: DropEffectAt,
-    /// One dragged path per drive while files are over the window.
-    dragged: RefCell<Option<Vec<String>>>,
+    folder_at: FolderAt,
+    dragged: RefCell<Option<Dragged>>,
+}
+
+/// What is over the window.
+struct Dragged {
+    /// One path per drive. Empty for files that have no path yet, such as mail attachments.
+    paths: Vec<String>,
+    by_right: bool,
+}
+
+/// Whether the source would write new files, for example from a mail or a ZIP archive.
+fn offers_new_files(obj: &IDataObject) -> bool {
+    let format = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) };
+    unsafe { obj.QueryGetData(&global_format(format as u16)) == S_OK }
+}
+
+/// Lets Windows save the dropped files, because only it knows how to read them.
+fn drop_on_folder(
+    folder: &str,
+    obj: &IDataObject,
+    dragged: &Dragged,
+    keys: MODIFIERKEYS_FLAGS,
+    pt: POINTL,
+    allowed: DROPEFFECT,
+) -> windows::core::Result<DROPEFFECT> {
+    let folder = to_wide(&strip_extended_length_prefix(folder));
+    let button = if dragged.by_right { MK_RBUTTON } else { MK_LBUTTON };
+    unsafe {
+        let folder: IShellItem = SHCreateItemFromParsingName(PCWSTR(folder.as_ptr()), None)?;
+        let target: IDropTarget = folder.BindToHandler(None, &BHID_SFUIObject)?;
+        let mut effect = allowed;
+        target.DragEnter(obj, keys | button, pt, &mut effect)?;
+        effect = allowed;
+        target.Drop(obj, keys, pt, &mut effect)?;
+        Ok(effect)
+    }
 }
 
 fn hdrop_format_etc() -> FORMATETC {
+    global_format(CF_HDROP.0)
+}
+
+fn global_format(format: u16) -> FORMATETC {
     FORMATETC {
-        cfFormat: CF_HDROP.0,
+        cfFormat: format,
         ptd: std::ptr::null_mut(),
         dwAspect: DVASPECT_CONTENT.0,
         lindex: -1,
@@ -1274,11 +1363,22 @@ fn drop_keys(keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT) -> (bool, bool) {
 impl ExplorerDropTarget {
     fn effect(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
         let dragged = self.dragged.borrow();
-        let Some(sources) = dragged.as_deref() else {
+        let Some(dragged) = dragged.as_ref() else {
             return DROPEFFECT_NONE;
         };
+        let sources = &dragged.paths;
         let (ctrl, shift) = drop_keys(keys, allowed);
         let wanted = (self.effect_at)(self.hwnd, POINT { x: pt.x, y: pt.y }, sources, ctrl, shift);
+        if sources.is_empty() {
+            // Only a folder can take them.
+            let is_folder = wanted == DROPEFFECT_COPY || wanted == DROPEFFECT_MOVE;
+            let copy = DROPEFFECT(DROPEFFECT_COPY.0 & allowed.0);
+            return match is_folder {
+                true if copy == DROPEFFECT_NONE => DROPEFFECT(DROPEFFECT_MOVE.0 & allowed.0),
+                true => copy,
+                false => DROPEFFECT_NONE,
+            };
+        }
         // Pinning a folder shows as a link, which not every source offers.
         let wanted = if wanted == DROPEFFECT_LINK && (allowed.0 & DROPEFFECT_LINK.0) == 0 {
             DROPEFFECT_COPY
@@ -1313,9 +1413,14 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        *self.dragged.borrow_mut() = pdataobj
-            .filter(|obj| unsafe { obj.QueryGetData(&hdrop_format_etc()) } == S_OK)
-            .map(|obj| one_per_drive(&dragged_files(obj)));
+        let by_right = (grfkeystate.0 & MK_RBUTTON.0) != 0;
+        *self.dragged.borrow_mut() = pdataobj.and_then(|obj| {
+            let paths = match unsafe { obj.QueryGetData(&hdrop_format_etc()) } {
+                S_OK => one_per_drive(&dragged_files(obj)),
+                _ => Vec::new(),
+            };
+            (!paths.is_empty() || offers_new_files(obj)).then_some(Dragged { paths, by_right })
+        });
         self.hover(grfkeystate, pt, pdweffect);
         Ok(())
     }
@@ -1351,7 +1456,21 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
             unsafe { *pdweffect }
         };
         let effect = self.effect(grfkeystate, pt, allowed);
-        *self.dragged.borrow_mut() = None;
+        let dragged = self.dragged.borrow_mut().take();
+        let by_right = dragged.as_ref().is_some_and(|dragged| dragged.by_right);
+        if let (Some(obj), Some(new)) = (pdataobj, dragged.filter(|dragged| dragged.paths.is_empty())) {
+            let folder = (self.folder_at)(self.hwnd, POINT { x: pt.x, y: pt.y });
+            let done = folder
+                .filter(|_| effect != DROPEFFECT_NONE)
+                .and_then(|folder| drop_on_folder(&folder, obj, &new, grfkeystate, *pt, allowed).ok());
+            unsafe {
+                if !pdweffect.is_null() {
+                    *pdweffect = done.unwrap_or(DROPEFFECT_NONE);
+                }
+                let _ = PostMessageW(self.hwnd, WM_EXPLORER_DRAG_LEAVE, WPARAM(0), LPARAM(0));
+            }
+            return Ok(());
+        }
         let files = match pdataobj {
             Some(obj) if effect != DROPEFFECT_NONE => dragged_files(obj),
             _ => Vec::new(),
@@ -1359,7 +1478,7 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
         let effect = if files.is_empty() { DROPEFFECT_NONE } else { effect };
         // We move the files ourselves. A source that is told "move" may delete them too, even
         // while they are still being copied.
-        let reported = if effect == DROPEFFECT_MOVE { DROPEFFECT_NONE } else { effect };
+        let reported = if effect == DROPEFFECT_MOVE || by_right { DROPEFFECT_NONE } else { effect };
         unsafe {
             if !pdweffect.is_null() {
                 *pdweffect = reported;
@@ -1375,6 +1494,7 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
                 screen_y: pt.y,
                 ctrl_held,
                 shift_held,
+                by_right,
             }));
             if PostMessageW(self.hwnd, WM_EXPLORER_DROP, WPARAM(0), LPARAM(ptr as isize)).is_err() {
                 drop(Box::from_raw(ptr));
@@ -1384,10 +1504,11 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
     }
 }
 
-pub fn register_drop_target(hwnd: HWND, effect_at: DropEffectAt) -> bool {
+pub fn register_drop_target(hwnd: HWND, effect_at: DropEffectAt, folder_at: FolderAt) -> bool {
     let target: IDropTarget = ExplorerDropTarget {
         hwnd,
         effect_at,
+        folder_at,
         dragged: RefCell::new(None),
     }
     .into();
@@ -1401,7 +1522,9 @@ pub fn unregister_drop_target(hwnd: HWND) {
 }
 
 #[implement(IDropSource)]
-struct ExplorerDropSource;
+struct ExplorerDropSource {
+    button: MODIFIERKEYS_FLAGS,
+}
 
 impl IDropSource_Impl for ExplorerDropSource_Impl {
     fn QueryContinueDrag(
@@ -1412,7 +1535,7 @@ impl IDropSource_Impl for ExplorerDropSource_Impl {
         if fescapepressed.as_bool() {
             return DRAGDROP_S_CANCEL;
         }
-        if (grfkeystate.0 & MK_LBUTTON.0) == 0 {
+        if (grfkeystate.0 & self.button.0) == 0 {
             return DRAGDROP_S_DROP;
         }
         S_OK
@@ -1494,12 +1617,12 @@ fn files_data_object(paths: &[String]) -> Option<IDataObject> {
 
 /// Initiates a synchronous OLE drag-and-drop operation for the given files/folders.
 /// Must be called on the UI thread WITHOUT holding `STATE.lock()`.
-pub fn start_drag_drop(paths: &[String]) -> DROPEFFECT {
+pub fn start_drag_drop(paths: &[String], button: MODIFIERKEYS_FLAGS) -> DROPEFFECT {
     let Some(data_obj) = files_data_object(paths) else {
         return DROPEFFECT_NONE;
     };
     unsafe {
-        let drop_src: IDropSource = ExplorerDropSource.into();
+        let drop_src: IDropSource = ExplorerDropSource { button }.into();
         let mut effect = DROPEFFECT_NONE;
         let hr = DoDragDrop(
             &data_obj,
@@ -1546,6 +1669,7 @@ mod tests {
         let target: IDropTarget = ExplorerDropTarget {
             hwnd: HWND::default(),
             effect_at,
+            folder_at: |_, _| None,
             dragged: RefCell::new(None),
         }
         .into();
@@ -1598,6 +1722,52 @@ mod tests {
             dragged.iter().map(|p| p.to_lowercase()).collect::<Vec<_>>(),
             paths.iter().map(|p| p.to_lowercase()).collect::<Vec<_>>()
         );
+    }
+
+    fn attachment_folder() -> PathBuf {
+        std::env::temp_dir().join(format!("my-explorer-attachment-{}", std::process::id()))
+    }
+
+    /// A file inside a ZIP archive has no path of its own, just like an attachment in a mail
+    /// program.
+    #[test]
+    fn a_file_without_a_path_is_saved_in_the_folder_it_is_dropped_on() {
+        assert!(init_ole());
+        let (dir, dest) = (attachment_folder(), attachment_folder().join("dest"));
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dir.join("inside.txt"), "hello").unwrap();
+        let zip = dir.join("mail.zip");
+        let made = std::process::Command::new("tar")
+            .args(["-a", "-c", "-f"])
+            .arg(&zip)
+            .arg("-C")
+            .arg(&dir)
+            .arg("inside.txt")
+            .status();
+        assert!(made.unwrap().success());
+
+        let target: IDropTarget = ExplorerDropTarget {
+            hwnd: HWND::default(),
+            effect_at: |_, _, files, ctrl, shift| drop_effect(files, "C:\\", ctrl, shift),
+            folder_at: |_, _| Some(attachment_folder().join("dest").to_string_lossy().into_owned()),
+            dragged: RefCell::new(None),
+        }
+        .into();
+        let path = to_wide(&zip.join("inside.txt").to_string_lossy());
+        let (over, dropped) = unsafe {
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None).unwrap();
+            let obj: IDataObject = item.BindToHandler(None, &BHID_DataObject).unwrap();
+            let pt = POINTL::default();
+            let mut over = DROPEFFECT_COPY;
+            target.DragEnter(&obj, LEFT, pt, &mut over).unwrap();
+            let mut dropped = DROPEFFECT_COPY;
+            target.Drop(&obj, MODIFIERKEYS_FLAGS(0), pt, &mut dropped).unwrap();
+            (over, dropped)
+        };
+        let saved = fs::read_to_string(dest.join("inside.txt"));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((over, dropped), (DROPEFFECT_COPY, DROPEFFECT_COPY));
+        assert_eq!(saved.unwrap(), "hello");
     }
 
     #[test]

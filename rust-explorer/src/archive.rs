@@ -197,7 +197,7 @@ pub mod win {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    fn tar_executable() -> PathBuf {
+    pub(crate) fn tar_executable() -> PathBuf {
         let sys_tar = PathBuf::from(r"C:\Windows\System32\tar.exe");
         if sys_tar.exists() {
             sys_tar

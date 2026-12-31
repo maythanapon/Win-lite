@@ -17,32 +17,12 @@ mod vectors;
 /// ready.
 #[cfg(windows)]
 fn send_to_window(kind: usize, path: &str) -> Option<bool> {
-    use std::ffi::c_void;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, SendMessageW, WM_COPYDATA,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
     let class = fs_win::to_wide(ui::WINDOW_CLASS_NAME);
     let window = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) }.ok()?;
-    if window.0.is_null() {
-        return None;
-    }
-    let data = COPYDATASTRUCT {
-        dwData: kind,
-        cbData: path.len() as u32,
-        lpData: path.as_ptr() as *mut c_void,
-    };
-    unsafe {
-        // Only the program the user just started may pass on the focus.
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, Some(&mut pid));
-        let _ = AllowSetForegroundWindow(pid);
-        let data = LPARAM(&data as *const _ as isize);
-        Some(SendMessageW(window, WM_COPYDATA, WPARAM(0), data).0 != 0)
-    }
+    (!window.0.is_null()).then(|| fs_win::send_path(window, kind, path))
 }
 
 #[cfg(windows)]
@@ -107,6 +87,15 @@ fn main() {
         .map(|w| w[1].trim().trim_matches('"').to_string())
         .filter(|s| !s.is_empty());
 
+    let moved_tab = args.iter().any(|a| a == "--moved-tab").then(|| {
+        std::io::read_to_string(std::io::stdin()).unwrap_or_default()
+    });
+
+    let at = args.windows(2).find(|w| w[0] == "--at").and_then(|w| {
+        let (x, y) = w[1].split_once(',')?;
+        Some((x.parse().ok()?, y.parse().ok()?))
+    });
+
     let mut initial_dir = None;
     let mut skip_next = false;
     for arg in args.iter().skip(1) {
@@ -114,7 +103,7 @@ fn main() {
             skip_next = false;
             continue;
         }
-        if arg == "--select" || arg == "--self-test-out" {
+        if arg == "--select" || arg == "--self-test-out" || arg == "--at" {
             skip_next = true;
             continue;
         }
@@ -178,7 +167,7 @@ fn main() {
         });
     }
 
-    if let Err(err) = ui::run_explorer(initial_dir, select_file) {
+    if let Err(err) = ui::run_explorer(initial_dir, select_file, at, moved_tab) {
         eprintln!("MyExplorer error: {err}");
         std::process::exit(1);
     }

@@ -4,13 +4,16 @@ use crate::nav::{
     is_same_parent, is_self_or_descendant, maybe_extended_path, same_drive,
     strip_extended_length_prefix,
 };
-use crate::undo::win::{com_copy_or_move_pairs, needs_long_path, Conflict};
+use crate::undo::win::{com_copy_or_move_pairs, needs_long_path, ComScope, Conflict};
 use crate::undo::UndoRecord;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
 use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
 
 /// What a paste or drop did. Part of it can succeed even when `problem` is set.
 #[derive(Debug, Default)]
@@ -143,6 +146,53 @@ pub fn drop_files(
         report.problem = Some(e);
     }
     Ok(report)
+}
+
+/// Puts a shortcut to every source in `dest_dir`. Returns those it made, and what stopped it.
+pub fn create_shortcuts(dest_dir: &str, sources: &[String]) -> (Vec<String>, Option<String>) {
+    let _com = ComScope::enter();
+    let dest_dir = strip_extended_length_prefix(dest_dir);
+    let mut made = Vec::new();
+    for src in existing(sources) {
+        let name = Path::new(&src).file_name().map(|name| name.to_string_lossy().into_owned());
+        // A drive has no name, only a letter.
+        let name = name.unwrap_or_else(|| src.chars().take(1).collect());
+        let path = (1..)
+            .map(|n| if n == 1 { String::new() } else { format!(" ({n})") })
+            .map(|number| Path::new(&dest_dir).join(format!("{name} - Shortcut{number}.lnk")))
+            .map(|path| path.to_string_lossy().into_owned())
+            .find(|path| !path_exists(path))
+            .unwrap_or_default();
+        if let Err(e) = save_shortcut(&src, &path) {
+            return (made, Some(format!("Cannot create a shortcut: {}", e.message())));
+        }
+        made.push(path);
+    }
+    (made, None)
+}
+
+fn save_shortcut(target: &str, shortcut: &str) -> windows::core::Result<()> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&HSTRING::from(target))?;
+        if let Some(folder) = Path::new(target).parent() {
+            link.SetWorkingDirectory(&HSTRING::from(folder.as_os_str()))?;
+        }
+        link.cast::<IPersistFile>()?.Save(&HSTRING::from(shortcut), true)
+    }
+}
+
+/// What a shortcut points to.
+pub fn shortcut_target(shortcut: &str) -> Option<String> {
+    let _com = ComScope::enter();
+    let mut path = [0u16; 1024];
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(shortcut), STGM_READ).ok()?;
+        link.GetPath(&mut path, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
+    }
+    let len = path.iter().position(|&c| c == 0)?;
+    Some(String::from_utf16_lossy(&path[..len]))
 }
 
 fn existing(sources: &[String]) -> impl Iterator<Item = String> + '_ {

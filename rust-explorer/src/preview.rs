@@ -140,6 +140,9 @@ where
 pub enum PreviewKind {
     Text,
     Image,
+    /// One page, as wide as the preview.
+    Document,
+    Video,
     Directory,
     Binary,
 }
@@ -183,6 +186,39 @@ pub struct PreviewData {
     pub total_bytes: u64,
     pub bitmap_key: String,
     pub image: Option<Arc<IconPixels>>,
+    pub page: usize,
+    pub pages: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scrolled {
+    To(i32),
+    /// Show this page instead.
+    Page(usize),
+}
+
+/// Scrolls by `step`. At the end of a page the next one follows.
+pub fn scroll_page(from: i32, step: i32, most: i32, page: usize, pages: usize) -> Scrolled {
+    if step > 0 && from >= most && page + 1 < pages {
+        Scrolled::Page(page + 1)
+    } else if step < 0 && from <= 0 && page > 0 {
+        Scrolled::Page(page - 1)
+    } else {
+        Scrolled::To(from.saturating_add(step).clamp(0, most.max(0)))
+    }
+}
+
+pub fn is_video_extension(ext_lower: &str) -> bool {
+    matches!(ext_lower, "mp4" | "m4v" | "mov" | "avi" | "wmv" | "mkv" | "webm" | "mts" | "m2ts" | "3gp")
+}
+
+/// Play time such as `1:05` or `1:02:03`.
+pub fn clock(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    match hours {
+        0 => format!("{minutes}:{seconds:02}"),
+        _ => format!("{hours}:{minutes:02}:{seconds:02}"),
+    }
 }
 
 pub fn is_image_extension(ext_lower: &str) -> bool {
@@ -320,7 +356,9 @@ pub fn summarize_directory_entries(path: &str) -> Option<(usize, usize)> {
 #[cfg(windows)]
 pub mod win {
     use super::*;
+    use crate::cloud::CloudState;
     use crate::nav::strip_extended_length_prefix;
+    use crate::office;
     use std::ffi::{c_void, OsStr};
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
@@ -452,15 +490,63 @@ pub mod win {
         }
     }
 
+    /// PDF, Office and video files, and any file of these kinds that is not on this device.
+    fn load_document(entry: &FileEntry, page: usize) -> Option<PreviewData> {
+        let extension = entry.extension.as_str();
+        let is_pdf = extension == "pdf";
+        let is_video = is_video_extension(extension);
+        if entry.is_dir || !(is_pdf || is_video || office::parts(extension).is_some()) {
+            return None;
+        }
+        let picture = || {
+            extract_shell_item_image(&entry.path, 384, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK).map(Arc::new)
+        };
+        let mut data = PreviewData {
+            request_id: 0,
+            metadata: PreviewMetadata::from_entry(entry),
+            page,
+            pages: 1,
+            kind: PreviewKind::Binary,
+            text: None,
+            text_truncated: false,
+            total_bytes: entry.size,
+            bitmap_key: format!("ql:{}@{}#{page}", entry.path.to_ascii_lowercase(), entry.modified_secs),
+            image: None,
+        };
+        if matches!(entry.cloud, Some(CloudState::OnlineOnly | CloudState::Waiting)) {
+            // Reading it would download all of it.
+            data.text = Some("This file is not on this device yet. Open it to download it.".to_string());
+            data.image = picture();
+        } else if is_video {
+            data.kind = PreviewKind::Video;
+            data.image = picture();
+        } else if is_pdf {
+            let (image, pages) = crate::pdf::render_page(&entry.path, page)?;
+            data.kind = PreviewKind::Document;
+            data.image = Some(Arc::new(image));
+            data.pages = pages;
+        } else {
+            let text = office::win::read_text(&strip_extended_length_prefix(&entry.path), extension)?;
+            let (text, is_cut) =
+                decode_text_preview(text.as_bytes(), MAX_TEXT_PREVIEW_BYTES, text.len() as u64).ok()?;
+            data.kind = PreviewKind::Text;
+            data.text = Some(text);
+            data.text_truncated = is_cut;
+        }
+        Some(data)
+    }
+
     /// Loads QuickLook preview content on a background COM STA thread and posts `WM_EXPLORER_PREVIEW_READY`.
-    pub fn spawn_preview_load(hwnd: HWND, request_id: u64, entry: FileEntry) {
+    pub fn spawn_preview_load(hwnd: HWND, request_id: u64, entry: FileEntry, page: usize) {
         let hwnd_raw = hwnd.0 as isize;
         std::thread::spawn(move || {
             let _com = ComScope::enter();
             let metadata = PreviewMetadata::from_entry(&entry);
             let bitmap_key = format!("ql:{}@{}", entry.path.to_ascii_lowercase(), entry.modified_secs);
 
-            let data = if entry.is_dir {
+            let data = if let Some(document) = load_document(&entry, page) {
+                PreviewData { request_id, ..document }
+            } else if entry.is_dir {
                 let text = summarize_directory_entries(&entry.path).map(|(dirs, files)| {
                     format!("Folder contains {dirs} subfolder(s) and {files} file(s).")
                 });
@@ -473,6 +559,8 @@ pub mod win {
                 PreviewData {
                     request_id,
                     metadata,
+                    page: 0,
+                    pages: 1,
                     kind: PreviewKind::Directory,
                     text,
                     text_truncated: false,
@@ -490,6 +578,8 @@ pub mod win {
                 PreviewData {
                     request_id,
                     metadata,
+                    page: 0,
+                    pages: 1,
                     kind: PreviewKind::Image,
                     text: None,
                     text_truncated: false,
@@ -502,6 +592,8 @@ pub mod win {
                     Ok((txt, truncated, total)) => PreviewData {
                         request_id,
                         metadata,
+                        page: 0,
+                        pages: 1,
                         kind: PreviewKind::Text,
                         text: Some(txt),
                         text_truncated: truncated,
@@ -519,6 +611,8 @@ pub mod win {
                         PreviewData {
                             request_id,
                             metadata,
+                            page: 0,
+                            pages: 1,
                             kind: PreviewKind::Binary,
                             text: None,
                             text_truncated: false,
@@ -538,6 +632,8 @@ pub mod win {
                 PreviewData {
                     request_id,
                     metadata,
+                    page: 0,
+                    pages: 1,
                     kind: PreviewKind::Binary,
                     text: None,
                     text_truncated: false,
@@ -630,6 +726,25 @@ mod tests {
         assert!(txt.len() <= 300); // tab expansion may slightly expand 256 bytes of input
         assert!(!txt.contains('\r'));
         assert!(txt.contains("    println!"));
+    }
+
+    #[test]
+    fn scrolling_past_the_end_turns_the_page() {
+        use Scrolled::{Page, To};
+        assert_eq!(scroll_page(0, 40, 100, 0, 3), To(40));
+        assert_eq!(scroll_page(80, 40, 100, 0, 3), To(100));
+        assert_eq!(scroll_page(100, 40, 100, 0, 3), Page(1));
+        assert_eq!(scroll_page(100, 40, 100, 2, 3), To(100));
+        assert_eq!(scroll_page(30, -40, 100, 1, 3), To(0));
+        assert_eq!(scroll_page(0, -40, 100, 1, 3), Page(0));
+        assert_eq!(scroll_page(0, -40, 100, 0, 3), To(0));
+        assert_eq!(scroll_page(0, 0, 0, 1, 3), To(0));
+        assert_eq!(scroll_page(i32::MAX, 40, 100, 0, 1), To(100));
+    }
+
+    #[test]
+    fn play_time_shows_hours_only_when_needed() {
+        assert_eq!([clock(0), clock(65), clock(3723)], ["0:00", "1:05", "1:02:03"]);
     }
 
     #[test]

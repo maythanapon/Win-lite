@@ -351,6 +351,21 @@ impl PaneState {
         self.active_tab = idx;
         &mut self.tabs[idx]
     }
+
+    /// Moves a tab to another place. The same tab stays open.
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        if from.max(to) >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active_tab = match self.active_tab {
+            open if open == from => to,
+            open if from < open && open <= to => open - 1,
+            open if to <= open && open < from => open + 1,
+            open => open,
+        };
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1375,6 +1390,20 @@ pub fn finalize_rename_name(input: &str, locked_ext: Option<&str>) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_a_tab_keeps_the_same_tab_open() {
+        let tab = |name: &str| TabState::new(Location::Dir(name.to_string()));
+        for (open, from, to, order) in [(0, 0, 2, "bca"), (1, 0, 2, "bca"), (2, 2, 0, "cab"), (0, 2, 1, "acb")] {
+            let mut pane = PaneState::new(tab("a"));
+            pane.tabs.extend([tab("b"), tab("c")]);
+            pane.active_tab = open;
+            let title = pane.tab().location.address_text();
+            pane.move_tab(from, to);
+            let now: String = pane.tabs.iter().map(|t| t.location.address_text()).collect();
+            assert_eq!((now.as_str(), pane.tab().location.address_text()), (order, title));
+        }
+    }
 
     #[test]
     fn quick_access_json_roundtrips_including_empty() {

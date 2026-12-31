@@ -41,11 +41,33 @@ Settings are JSON files in `%LOCALAPPDATA%\MyExplorer`, separate from Win-lite's
 ## Shortcuts
 
 - `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab`: new tab / close tab / switch tab
-- `Ctrl+L` or `Alt+D`: edit the path
+- `Ctrl+N`: new window
+- `Ctrl+L` or `Alt+D`: edit the path; `Up` / `Down` pick a suggested folder and `Tab` fills it in
 - `Ctrl+F`, or just start typing: find files by name in the current folder and its subfolders
 - `Alt+Left` / `Alt+Right` / `Alt+Up`: back / forward / up
 - `Ctrl+Shift+N` / `F2` / `F5`: new folder / rename / refresh
 - `Del` / `Shift+Del`: move to Recycle Bin / delete permanently
+- `Alt+Enter`: properties of everything selected
+- `Space`: preview
+
+## Tabs and windows
+
+Drag a tab to reorder it. Drag it out of the window to open it in a new one, or drop it on another My Explorer window to move it there.
+
+## Dragging files
+
+Drag with the right mouse button to choose between copying, moving and creating shortcuts. Files dragged out of a mail program or a ZIP archive are saved in the folder you drop them on.
+
+## Preview
+
+Select a file and press `Space`:
+
+- PDF: one page at a time; scrolling past the end turns the page
+- Word and PowerPoint: the text only
+- Excel: the text of the first sheet; dates appear as the numbers Excel stores
+- video: click to pause, click the bar to jump; it plays what Windows itself can play
+
+A PDF, Office or video file that is only in the cloud is not downloaded for a preview.
 
 ## Columns in Details
 
